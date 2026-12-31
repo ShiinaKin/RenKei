@@ -18,7 +18,7 @@ fun Application.configureMonitoring() {
         verify { callId: String ->
             CALL_ID_REGEX.matches(callId)
         }
-        generate(length = 16)
+        generate(length = 16, dictionary = CALL_ID_DICTIONARY)
     }
     install(CallLogging) {
         level = Level.INFO
@@ -40,4 +40,5 @@ internal fun sanitizedPathForLog(path: String): String =
     }
 
 private val CALL_ID_REGEX = Regex("^[A-Za-z0-9._-]{1,64}$")
+private const val CALL_ID_DICTIONARY = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
 private const val MAX_LOGGED_PATH_LENGTH = 200

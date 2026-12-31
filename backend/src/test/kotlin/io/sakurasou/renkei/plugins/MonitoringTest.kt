@@ -20,10 +20,12 @@ class MonitoringTest {
                 routing { get("health") { call.respond(HttpStatusCode.OK) } }
             }
 
-            val response = client.get("/health")
+            repeat(20) {
+                val response = client.get("/health")
 
-            assertEquals(HttpStatusCode.OK, response.status)
-            assertEquals(16, assertNotNull(response.headers[HttpHeaders.XRequestId]).length)
+                assertEquals(HttpStatusCode.OK, response.status)
+                assertEquals(16, assertNotNull(response.headers[HttpHeaders.XRequestId]).length)
+            }
         }
 
     @Test
