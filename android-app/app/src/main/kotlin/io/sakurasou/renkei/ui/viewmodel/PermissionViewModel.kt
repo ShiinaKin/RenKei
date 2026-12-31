@@ -6,6 +6,8 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import io.sakurasou.renkei.call.bridge.CallAudioCapabilities
+import io.sakurasou.renkei.call.bridge.CallAudioCapabilityInspector
 import io.sakurasou.renkei.permission.PermissionStatus
 import io.sakurasou.renkei.permission.permissionStatuses
 import io.sakurasou.renkei.root.KsuKeepAliveManager
@@ -24,6 +26,7 @@ class PermissionViewModel
 constructor(
     @ApplicationContext private val context: Context,
     private val ksuKeepAliveManager: KsuKeepAliveManager,
+    private val callAudioCapabilityInspector: CallAudioCapabilityInspector,
 ) : ViewModel() {
     private val roleManager = context.getSystemService(RoleManager::class.java)
     private val systemPermissions = MutableStateFlow(readSystemPermissions())
@@ -40,6 +43,7 @@ constructor(
                 callScreeningRoleAvailable = system.callScreeningRoleAvailable,
                 rootAccess = diagnostics.rootAccess,
                 isCheckingRoot = isBusy,
+                callAudioCapabilities = system.callAudioCapabilities,
             )
         }.stateIn(
             scope = viewModelScope,
@@ -49,6 +53,7 @@ constructor(
                     permissions = systemPermissions.value.permissions,
                     callScreeningRoleGranted = systemPermissions.value.callScreeningRoleGranted,
                     callScreeningRoleAvailable = systemPermissions.value.callScreeningRoleAvailable,
+                    callAudioCapabilities = systemPermissions.value.callAudioCapabilities,
                 ),
         )
 
@@ -72,6 +77,7 @@ constructor(
             permissions = permissionStatuses(context),
             callScreeningRoleGranted = roleManager.isRoleHeld(RoleManager.ROLE_CALL_SCREENING),
             callScreeningRoleAvailable = roleManager.isRoleAvailable(RoleManager.ROLE_CALL_SCREENING),
+            callAudioCapabilities = callAudioCapabilityInspector.inspect(),
         )
 
     private companion object {
@@ -83,4 +89,5 @@ private data class SystemPermissionSnapshot(
     val permissions: List<PermissionStatus>,
     val callScreeningRoleGranted: Boolean,
     val callScreeningRoleAvailable: Boolean,
+    val callAudioCapabilities: CallAudioCapabilities,
 )

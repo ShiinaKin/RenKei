@@ -14,14 +14,18 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import dagger.hilt.android.AndroidEntryPoint
 import io.sakurasou.renkei.R
+import io.sakurasou.renkei.call.bridge.CallBridgeService
 import io.sakurasou.renkei.consumer.EventDatabaseListener
+import io.sakurasou.renkei.data.SettingsRepository
 import io.sakurasou.renkei.module.IoDispatcher
 import io.sakurasou.renkei.module.dao.IncomingCallEventDAO
+import io.sakurasou.renkei.module.entity.BaseEvent
 import io.sakurasou.renkei.module.entity.IncomingCallEvent
 import javax.inject.Inject
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 @AndroidEntryPoint
@@ -31,6 +35,9 @@ class IncomingCallScreeningService : CallScreeningService() {
 
     @Inject
     lateinit var eventDatabaseListener: EventDatabaseListener
+
+    @Inject
+    lateinit var settingsRepository: SettingsRepository
 
     @Inject
     @IoDispatcher
@@ -64,15 +71,24 @@ class IncomingCallScreeningService : CallScreeningService() {
 
     private fun persistIncomingCall(receipt: IncomingCallReceipt) {
         CoroutineScope(SupervisorJob() + ioDispatcher).launch {
+            val settings = runCatching { settingsRepository.settings.first() }.getOrNull()
+            val bridgeEnabled = settings != null && settings.callForwardingEnabled && settings.token.isNotBlank()
+            if (bridgeEnabled) {
+                CallBridgeService.startForIncomingCall(applicationContext, receipt.callerNumber)
+            }
+            val initialStatus = if (bridgeEnabled) BaseEvent.Status.SENT else BaseEvent.Status.WAITING
             runCatching {
                 incomingCallEventDAO.save(
                     IncomingCallEvent(
                         number = receipt.callerNumber,
+                        status = initialStatus,
                         createdTime = receipt.receivedAtEpochMillis,
                     ),
                 )
             }.onSuccess {
-                eventDatabaseListener.notifyNewEvent()
+                if (!bridgeEnabled) {
+                    eventDatabaseListener.notifyNewEvent()
+                }
             }.onFailure { error ->
                 Log.e(TAG, "Failed to persist incoming call", error)
             }

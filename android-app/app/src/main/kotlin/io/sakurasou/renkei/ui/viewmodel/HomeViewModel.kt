@@ -6,9 +6,15 @@ import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import io.sakurasou.renkei.call.IncomingCallReceipt
+import io.sakurasou.renkei.call.bridge.CallAudioCapabilities
+import io.sakurasou.renkei.call.bridge.CallAudioCapabilityInspector
+import io.sakurasou.renkei.call.bridge.CallAudioMode
+import io.sakurasou.renkei.call.bridge.CallBridgeService
+import io.sakurasou.renkei.call.bridge.CallBridgeSnapshot
 import io.sakurasou.renkei.consumer.DaemonService
 import io.sakurasou.renkei.consumer.EventConsumer
 import io.sakurasou.renkei.data.IncomingCallRepository
+import io.sakurasou.renkei.data.SettingsRepository
 import io.sakurasou.renkei.data.SmsRepository
 import io.sakurasou.renkei.root.KeepAliveDiagnostics
 import io.sakurasou.renkei.root.KsuKeepAliveManager
@@ -31,6 +37,13 @@ data class RootKeepAliveUiState(
     val isError: Boolean = false,
 )
 
+data class VoiceForwardingUiState(
+    val enabled: Boolean = false,
+    val audioMode: CallAudioMode = CallAudioMode.AUTO,
+    val capabilities: CallAudioCapabilities = CallAudioCapabilities(),
+    val bridgeSnapshot: CallBridgeSnapshot = CallBridgeSnapshot(),
+)
+
 data class HomeUiState(
     val latestSms: SmsReceipt? = null,
     val latestIncomingCall: IncomingCallReceipt? = null,
@@ -38,6 +51,7 @@ data class HomeUiState(
     val simulatedNotificationMessage: String? = null,
     val isSimulatedNotificationError: Boolean = false,
     val rootKeepAlive: RootKeepAliveUiState = RootKeepAliveUiState(),
+    val voiceForwarding: VoiceForwardingUiState = VoiceForwardingUiState(),
 )
 
 @HiltViewModel
@@ -47,11 +61,14 @@ constructor(
     @ApplicationContext private val context: Context,
     smsRepository: SmsRepository,
     incomingCallRepository: IncomingCallRepository,
+    private val settingsRepository: SettingsRepository,
     private val eventConsumer: EventConsumer,
     private val ksuKeepAliveManager: KsuKeepAliveManager,
+    private val callAudioCapabilityInspector: CallAudioCapabilityInspector,
 ) : ViewModel() {
     private val simulatedNotificationState = MutableStateFlow(SimulatedNotificationState())
     private val keepAliveFeedbackState = MutableStateFlow(KeepAliveFeedbackState())
+    private val audioCapabilitiesState = MutableStateFlow(callAudioCapabilityInspector.inspect())
 
     private val rootKeepAliveUiState =
         combine(
@@ -69,13 +86,28 @@ constructor(
             )
         }
 
+    private val voiceForwardingUiState =
+        combine(
+            settingsRepository.settings,
+            audioCapabilitiesState,
+            CallBridgeService.snapshot,
+        ) { settings, capabilities, bridgeSnapshot ->
+            VoiceForwardingUiState(
+                enabled = settings.callForwardingEnabled,
+                audioMode = settings.callAudioMode,
+                capabilities = capabilities,
+                bridgeSnapshot = bridgeSnapshot,
+            )
+        }
+
     val uiState: StateFlow<HomeUiState> =
         combine(
             smsRepository.observeLatest(),
             incomingCallRepository.observeLatest(),
             simulatedNotificationState,
             rootKeepAliveUiState,
-        ) { latestSms, latestIncomingCall, simulatedNotification, rootKeepAlive ->
+            voiceForwardingUiState,
+        ) { latestSms, latestIncomingCall, simulatedNotification, rootKeepAlive, voiceForwarding ->
             HomeUiState(
                 latestSms = latestSms,
                 latestIncomingCall = latestIncomingCall,
@@ -83,6 +115,7 @@ constructor(
                 simulatedNotificationMessage = simulatedNotification.message,
                 isSimulatedNotificationError = simulatedNotification.isError,
                 rootKeepAlive = rootKeepAlive,
+                voiceForwarding = voiceForwarding,
             )
         }.stateIn(
             scope = viewModelScope,
@@ -92,6 +125,26 @@ constructor(
 
     init {
         refreshKeepAliveDiagnostics()
+    }
+
+    fun setVoiceForwardingEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepository.setCallForwardingEnabled(enabled)
+        }
+    }
+
+    fun setCallAudioMode(mode: CallAudioMode) {
+        viewModelScope.launch {
+            settingsRepository.setCallAudioMode(mode)
+        }
+    }
+
+    fun startTestCallSession() {
+        CallBridgeService.startTestSession(context)
+    }
+
+    fun stopCallBridge() {
+        CallBridgeService.stop(context)
     }
 
     fun setServiceEnabled(enabled: Boolean) {
@@ -146,6 +199,7 @@ constructor(
     }
 
     fun refreshKeepAliveDiagnostics() {
+        audioCapabilitiesState.value = callAudioCapabilityInspector.inspect()
         viewModelScope.launch {
             ksuKeepAliveManager.refreshDiagnostics()
         }

@@ -1,0 +1,157 @@
+package io.sakurasou.renkei.call.bridge
+
+import io.sakurasou.renkei.module.IoDispatcher
+import io.sakurasou.renkei.network.ServerRequestException
+import io.sakurasou.renkei.settings.AppSettings
+import java.util.concurrent.TimeUnit
+import javax.inject.Inject
+import javax.inject.Singleton
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+
+@Serializable
+data class CreateCallSessionRequest(
+    val callerNumber: String,
+    val audioMode: String,
+)
+
+@Serializable
+data class CreateCallSessionResponse(
+    val sessionId: String,
+    val sampleRate: Int = PcmAudioUtils.WIRE_SAMPLE_RATE,
+    val expiresAtEpochMillis: Long,
+    val notifiedSubscribers: Int = 0,
+)
+
+@Serializable
+data class EndCallSessionRequest(
+    val reason: String,
+)
+
+@Serializable
+data class CallControlMessage(
+    val type: String,
+    val state: String? = null,
+    val audioMode: String? = null,
+    val connected: Boolean? = null,
+    val detail: String? = null,
+    val digit: String? = null,
+    val reason: String? = null,
+    val message: String? = null,
+)
+
+@Singleton
+class CallSignalingClient
+@Inject
+constructor(
+    private val okHttpClient: OkHttpClient,
+    @IoDispatcher private val ioDispatcher: CoroutineDispatcher,
+) {
+    private val json =
+        Json {
+            ignoreUnknownKeys = true
+            explicitNulls = false
+        }
+
+    suspend fun createSession(
+        settings: AppSettings,
+        callerNumber: String,
+        audioMode: CallAudioMode,
+    ): CreateCallSessionResponse =
+        withContext(ioDispatcher) {
+            require(settings.token.isNotBlank()) { "设备尚未注册，无法创建通话会话" }
+            val payload = CreateCallSessionRequest(callerNumber = callerNumber, audioMode = audioMode.name)
+            val request =
+                Request
+                    .Builder()
+                    .url(httpEndpoint(settings, "call/sessions"))
+                    .header("Authorization", "Bearer ${settings.token}")
+                    .post(json.encodeToString(payload).toRequestBody(JSON_MEDIA_TYPE))
+                    .build()
+
+            okHttpClient.newCall(request).execute().use { response ->
+                val body = response.body.string()
+                if (!response.isSuccessful) {
+                    throw ServerRequestException(response.code, body)
+                }
+                json.decodeFromString<CreateCallSessionResponse>(body)
+            }
+        }
+
+    suspend fun notifySessionEnded(
+        settings: AppSettings,
+        sessionId: String,
+        reason: String,
+    ) {
+        withContext(ioDispatcher) {
+            if (settings.token.isBlank()) return@withContext
+            val request =
+                Request
+                    .Builder()
+                    .url(httpEndpoint(settings, "call/sessions/$sessionId/ended"))
+                    .header("Authorization", "Bearer ${settings.token}")
+                    .post(json.encodeToString(EndCallSessionRequest(reason)).toRequestBody(JSON_MEDIA_TYPE))
+                    .build()
+            okHttpClient.newCall(request).execute().close()
+        }
+    }
+
+    fun openWebSocket(
+        settings: AppSettings,
+        sessionId: String,
+        listener: WebSocketListener,
+    ): WebSocket {
+        require(settings.token.isNotBlank()) { "设备尚未注册，无法建立语音通道" }
+        val request =
+            Request
+                .Builder()
+                .url(wsEndpoint(settings, "call/ws/android/$sessionId"))
+                .header("Authorization", "Bearer ${settings.token}")
+                .build()
+        val wsClient =
+            okHttpClient
+                .newBuilder()
+                .pingInterval(WS_PING_INTERVAL_SECONDS, TimeUnit.SECONDS)
+                .readTimeout(0, TimeUnit.MILLISECONDS)
+                .build()
+        return wsClient.newWebSocket(request, listener)
+    }
+
+    fun encodeControl(message: CallControlMessage): String = json.encodeToString(message)
+
+    fun decodeControl(raw: String): CallControlMessage? =
+        runCatching { json.decodeFromString<CallControlMessage>(raw) }.getOrNull()
+
+    private fun httpEndpoint(
+        settings: AppSettings,
+        path: String,
+    ): String = "${settings.serverAddress.trimEnd('/')}:${settings.serverPort}/${path.trimStart('/')}"
+
+    private fun wsEndpoint(
+        settings: AppSettings,
+        path: String,
+    ): String {
+        val base = settings.serverAddress.trimEnd('/')
+        val wsBase =
+            when {
+                base.startsWith("https://", ignoreCase = true) -> "wss://" + base.removePrefix("https://")
+                base.startsWith("http://", ignoreCase = true) -> "ws://" + base.removePrefix("http://")
+                else -> base
+            }
+        return "$wsBase:${settings.serverPort}/${path.trimStart('/')}"
+    }
+
+    private companion object {
+        val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        const val WS_PING_INTERVAL_SECONDS = 15L
+    }
+}

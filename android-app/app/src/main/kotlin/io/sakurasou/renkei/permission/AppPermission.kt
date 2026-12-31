@@ -35,6 +35,18 @@ enum class AppPermission(
         description = "Android 只有在授予此权限后，才会把通讯录号码交给来电筛选服务；RenKei 不读取或上传通讯录。",
         stage = "来电通知",
     ),
+    RECORD_AUDIO(
+        manifestName = Manifest.permission.RECORD_AUDIO,
+        title = "录制音频",
+        description = "语音通话转发时采集通话下行或麦克风音频；仅在通话转发会话期间使用。",
+        stage = "语音转发",
+    ),
+    ANSWER_PHONE_CALLS(
+        manifestName = Manifest.permission.ANSWER_PHONE_CALLS,
+        title = "接听与挂断电话",
+        description = "允许在远端网页点击「接听」「拒接」或「挂断」时控制本机来电。",
+        stage = "语音转发",
+    ),
     ;
 
     fun isGranted(context: Context): Boolean =

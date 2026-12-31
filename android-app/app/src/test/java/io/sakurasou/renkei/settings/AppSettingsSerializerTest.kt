@@ -1,5 +1,6 @@
 package io.sakurasou.renkei.settings
 
+import io.sakurasou.renkei.call.bridge.CallAudioMode
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.runBlocking
@@ -17,6 +18,8 @@ class AppSettingsSerializerTest {
                     identifier = "test-device",
                     token = "test-token",
                     rootKeepAliveEnabled = true,
+                    callForwardingEnabled = true,
+                    callAudioMode = CallAudioMode.TELEPHONY_DIRECT,
                 )
             val output = ByteArrayOutputStream()
 
@@ -51,5 +54,7 @@ class AppSettingsSerializerTest {
             assertEquals("test-device", settings.identifier)
             assertEquals("", settings.token)
             assertEquals(false, settings.rootKeepAliveEnabled)
+            assertEquals(false, settings.callForwardingEnabled)
+            assertEquals(CallAudioMode.AUTO, settings.callAudioMode)
         }
 }

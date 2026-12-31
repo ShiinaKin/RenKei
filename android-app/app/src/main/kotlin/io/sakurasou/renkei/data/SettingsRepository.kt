@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.dataStore
 import dagger.hilt.android.qualifiers.ApplicationContext
+import io.sakurasou.renkei.call.bridge.CallAudioMode
 import io.sakurasou.renkei.settings.AppSettings
 import io.sakurasou.renkei.settings.AppSettingsSerializer
 import java.io.IOException
@@ -46,5 +47,13 @@ constructor(
 
     suspend fun setRootKeepAliveEnabled(enabled: Boolean) {
         dataStore.updateData { current -> current.copy(rootKeepAliveEnabled = enabled) }
+    }
+
+    suspend fun setCallForwardingEnabled(enabled: Boolean) {
+        dataStore.updateData { current -> current.copy(callForwardingEnabled = enabled) }
+    }
+
+    suspend fun setCallAudioMode(mode: CallAudioMode) {
+        dataStore.updateData { current -> current.copy(callAudioMode = mode) }
     }
 }
