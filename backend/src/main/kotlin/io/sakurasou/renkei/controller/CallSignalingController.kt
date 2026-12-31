@@ -1,0 +1,206 @@
+package io.sakurasou.renkei.controller
+
+import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
+import io.ktor.server.request.receive
+import io.ktor.server.response.header
+import io.ktor.server.response.respond
+import io.ktor.server.response.respondText
+import io.ktor.server.routing.Route
+import io.ktor.server.routing.get
+import io.ktor.server.routing.post
+import io.ktor.server.routing.route
+import io.ktor.server.websocket.webSocket
+import io.ktor.websocket.CloseReason
+import io.ktor.websocket.Frame
+import io.ktor.websocket.close
+import io.ktor.websocket.readBytes
+import io.ktor.websocket.readText
+import io.sakurasou.renkei.call.CallControlMessage
+import io.sakurasou.renkei.call.CallNotificationDispatcher
+import io.sakurasou.renkei.call.CallSessionManager
+import io.sakurasou.renkei.call.CreateCallSessionRequest
+import io.sakurasou.renkei.call.CreateCallSessionResponse
+import io.sakurasou.renkei.call.EndCallSessionRequest
+import io.sakurasou.renkei.call.RedeemCallSessionRequest
+import io.sakurasou.renkei.extension.getDeviceUniqueID
+import io.sakurasou.renkei.util.logReference
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import org.slf4j.LoggerFactory
+
+private val callJson =
+    Json {
+        ignoreUnknownKeys = true
+        explicitNulls = false
+    }
+private val callLogger = LoggerFactory.getLogger("CallSignalingController")
+private const val WEB_AUTH_TIMEOUT_MILLIS = 10_000L
+
+fun Route.publicCallRoutes(sessionManager: CallSessionManager) {
+    route("call") {
+        get {
+            call.response.header(HttpHeaders.CacheControl, "no-store")
+            call.response.header("Referrer-Policy", "no-referrer")
+            call.response.header("X-Robots-Tag", "noindex, nofollow")
+            call.response.header(
+                "Content-Security-Policy",
+                "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self' ws: wss:",
+            )
+            call.respondText(CALL_WEB_PAGE, ContentType.Text.Html, HttpStatusCode.OK)
+        }
+
+        post("redeem") {
+            call.response.header(HttpHeaders.CacheControl, "no-store")
+            val request = call.receive<RedeemCallSessionRequest>()
+            val token = request.token.trim()
+            if (token.isBlank()) {
+                call.respond(HttpStatusCode.BadRequest, "Missing call token")
+                return@post
+            }
+            val session = sessionManager.redeemWebToken(token)
+            if (session == null) {
+                call.respond(HttpStatusCode.Gone, "Call session is invalid, expired, or ended")
+                return@post
+            }
+            call.respond(HttpStatusCode.OK, session)
+        }
+
+        webSocket("ws/web/{sessionId}") {
+            val sessionId = call.parameters["sessionId"]?.trim().orEmpty()
+            if (sessionId.isBlank()) {
+                close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "Missing sessionId"))
+                return@webSocket
+            }
+
+            val authFrame = withTimeoutOrNull(WEB_AUTH_TIMEOUT_MILLIS) { incoming.receiveCatching().getOrNull() }
+            val authMsg =
+                (authFrame as? Frame.Text)
+                    ?.let { runCatching { callJson.decodeFromString<CallControlMessage>(it.readText()) }.getOrNull() }
+            val wsToken = authMsg?.takeIf { it.type == "auth" }?.token?.trim()
+            val verified = wsToken?.let { sessionManager.verifyWebSocketToken(sessionId, it) }
+            if (verified == null) {
+                close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "Unauthorized"))
+                return@webSocket
+            }
+
+            val attached = sessionManager.attachWebSocket(sessionId, this)
+            if (!attached) {
+                close(CloseReason(CloseReason.Codes.NORMAL, "Session ended"))
+                return@webSocket
+            }
+
+            send(
+                Frame.Text(
+                    callJson.encodeToString(
+                        CallControlMessage(
+                            type = "ready",
+                            sessionId = verified.sessionId,
+                            callerNumber = verified.callerNumber,
+                            state = verified.state,
+                            audioMode = verified.audioMode,
+                            sampleRate = verified.sampleRate,
+                        ),
+                    ),
+                ),
+            )
+
+            try {
+                for (frame in incoming) {
+                    when (frame) {
+                        is Frame.Text -> sessionManager.relayControlFromWeb(sessionId, frame.readText())
+                        is Frame.Binary -> sessionManager.relayAudioFromWeb(sessionId, frame.readBytes())
+                        else -> Unit
+                    }
+                }
+            } finally {
+                sessionManager.detachWebSocket(sessionId, this)
+            }
+        }
+    }
+}
+
+fun Route.authenticatedCallRoutes(
+    sessionManager: CallSessionManager,
+    callNotificationDispatcher: CallNotificationDispatcher,
+) {
+    route("call") {
+        post("sessions") {
+            val publisherDeviceId = call.getDeviceUniqueID()
+            val request = call.receive<CreateCallSessionRequest>()
+            val created =
+                sessionManager.createSession(
+                    publisherDeviceId = publisherDeviceId,
+                    callerNumber = request.callerNumber,
+                    audioMode = request.audioMode,
+                )
+            val notified =
+                callNotificationDispatcher.notifyIncomingCall(
+                    publisherDeviceId = publisherDeviceId,
+                    sessionId = created.sessionId,
+                    callerNumber = request.callerNumber,
+                    webToken = created.webToken,
+                )
+            callLogger.info(
+                "Created call session: sessionId={}, publisherRef={}, notifiedSubscribers={}",
+                created.sessionId.take(8),
+                logReference(publisherDeviceId),
+                notified,
+            )
+            call.respond(
+                HttpStatusCode.Created,
+                CreateCallSessionResponse(
+                    sessionId = created.sessionId,
+                    sampleRate = created.sampleRate,
+                    expiresAtEpochMillis = created.expiresAtEpochMillis,
+                    notifiedSubscribers = notified,
+                ),
+            )
+        }
+
+        post("sessions/{sessionId}/ended") {
+            val publisherDeviceId = call.getDeviceUniqueID()
+            val sessionId = call.parameters["sessionId"]?.trim().orEmpty()
+            if (sessionId.isBlank()) {
+                call.respond(HttpStatusCode.BadRequest, "Missing sessionId")
+                return@post
+            }
+            if (!sessionManager.verifyAndroidOwnership(sessionId, publisherDeviceId)) {
+                call.respond(HttpStatusCode.NotFound, "Call session not found")
+                return@post
+            }
+            val request = runCatching { call.receive<EndCallSessionRequest>() }.getOrDefault(EndCallSessionRequest())
+            sessionManager.endSession(sessionId, request.reason)
+            call.respond(HttpStatusCode.NoContent)
+        }
+
+        webSocket("ws/android/{sessionId}") {
+            val publisherDeviceId = call.getDeviceUniqueID()
+            val sessionId = call.parameters["sessionId"]?.trim().orEmpty()
+            if (sessionId.isBlank() || !sessionManager.verifyAndroidOwnership(sessionId, publisherDeviceId)) {
+                close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "Unauthorized or unknown session"))
+                return@webSocket
+            }
+
+            val attached = sessionManager.attachAndroidSocket(sessionId, this)
+            if (!attached) {
+                close(CloseReason(CloseReason.Codes.NORMAL, "Session ended"))
+                return@webSocket
+            }
+
+            try {
+                for (frame in incoming) {
+                    when (frame) {
+                        is Frame.Text -> sessionManager.relayControlFromAndroid(sessionId, frame.readText())
+                        is Frame.Binary -> sessionManager.relayAudioFromAndroid(sessionId, frame.readBytes())
+                        else -> Unit
+                    }
+                }
+            } finally {
+                sessionManager.detachAndroidSocket(sessionId, this)
+            }
+        }
+    }
+}

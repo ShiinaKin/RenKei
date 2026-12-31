@@ -19,7 +19,11 @@ import org.slf4j.LoggerFactory
 class BarkClient(
     private val config: BarkConfig,
     private val httpClient: HttpClient = createHttpClient(config),
-    private val json: Json = Json { ignoreUnknownKeys = true },
+    private val json: Json =
+        Json {
+            ignoreUnknownKeys = true
+            explicitNulls = false
+        },
 ) :
     BarkNotifier,
     AutoCloseable {
@@ -55,8 +59,11 @@ class BarkClient(
                     title = message.title?.takeIf(String::isNotBlank) ?: config.title,
                     body = message.body.ifBlank { DEFAULT_BODY },
                     group = config.group,
-                    id = "renkei-message-$messageID",
+                    id = message.notificationId?.takeIf(String::isNotBlank) ?: "renkei-message-$messageID",
                     url = message.url,
+                    call = if (message.call) "1" else null,
+                    level = message.level?.takeIf(String::isNotBlank),
+                    sound = message.sound?.takeIf(String::isNotBlank),
                 ),
             )
         val ciphertext = crypto.encrypt(encryptedPayload)

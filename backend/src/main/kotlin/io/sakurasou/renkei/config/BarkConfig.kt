@@ -44,6 +44,8 @@ data class BarkConfig(
 
     fun messageURL(token: String): URI = URI.create("${publicBaseURL.toString().trimEnd('/')}/notification-message#$token")
 
+    fun callURL(token: String): URI = URI.create("${publicBaseURL.toString().trimEnd('/')}/call#$token")
+
     private fun requireSecureHttpURL(
         uri: URI,
         label: String,

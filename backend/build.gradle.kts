@@ -30,6 +30,7 @@ dependencies {
     implementation(ktorLibs.server.statusPages)
     implementation(ktorLibs.server.core)
     implementation(ktorLibs.server.requestValidation)
+    implementation(ktorLibs.server.websockets)
 
     implementation(ktorLibs.client.core)
     implementation(ktorLibs.client.cio)
@@ -51,5 +52,6 @@ dependencies {
 
     testImplementation(kotlin("test"))
     testImplementation(ktorLibs.client.mock)
+    testImplementation(ktorLibs.client.websockets)
     testImplementation(ktorLibs.server.testHost)
 }

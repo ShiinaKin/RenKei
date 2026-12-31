@@ -9,6 +9,7 @@ import io.sakurasou.renkei.plugins.configureMonitoring
 import io.sakurasou.renkei.plugins.configureRouting
 import io.sakurasou.renkei.plugins.configureSecurity
 import io.sakurasou.renkei.plugins.configureSerialization
+import io.sakurasou.renkei.plugins.configureSockets
 
 fun main(args: Array<String>) {
     io.ktor.server.cio.EngineMain
@@ -23,5 +24,6 @@ fun Application.mainModule() {
     configureMonitoring()
     configureSerialization()
     configureSecurity()
+    configureSockets()
     configureRouting()
 }

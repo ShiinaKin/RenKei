@@ -33,3 +33,6 @@ bark:
   encryptionKey: "$BARK_ENCRYPTION_KEY:"
   timeoutMillis: "$BARK_TIMEOUT_MILLIS:10000"
   messageLinkTtlSeconds: "$BARK_MESSAGE_LINK_TTL_SECONDS:600"
+call:
+  ringingTtlSeconds: "$CALL_RINGING_TTL_SECONDS:120"
+  activeTtlSeconds: "$CALL_ACTIVE_TTL_SECONDS:7200"

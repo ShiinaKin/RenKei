@@ -2,7 +2,10 @@ package io.sakurasou.renkei.di
 
 import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationStopped
+import io.sakurasou.renkei.call.CallNotificationDispatcher
+import io.sakurasou.renkei.call.CallSessionManager
 import io.sakurasou.renkei.config.loadBarkConfig
+import io.sakurasou.renkei.config.loadCallForwardingConfig
 import io.sakurasou.renkei.model.dao.device.DeviceDAO
 import io.sakurasou.renkei.model.dao.device.DeviceDAOImpl
 import io.sakurasou.renkei.model.dao.message.MessageDAO
@@ -22,9 +25,11 @@ import org.slf4j.LoggerFactory
 object InstanceCenter {
     private var notification: MessageNotification? = null
     private var barkNotifier: BarkNotifier? = null
+    private var callSessionManager: CallSessionManager? = null
 
     fun init(application: Application) {
         val barkConfig = application.loadBarkConfig()
+        val callConfig = application.loadCallForwardingConfig()
         diOperation {
             regist<DeviceDAO> { DeviceDAOImpl() }
             regist<MessageDAO> { MessageDAOImpl() }
@@ -33,6 +38,15 @@ object InstanceCenter {
             regist<NotificationTargetDAO> { SqlNotificationTargetDAO() }
             regist<BarkNotifier> {
                 barkConfig?.let(::BarkClient) ?: DisabledBarkNotifier
+            }
+            regist { CallSessionManager(callConfig) }
+            regist { scope ->
+                CallNotificationDispatcher(
+                    subscribeRelationDAO = scope.get(),
+                    notificationTargetDAO = scope.get(),
+                    barkNotifier = scope.get(),
+                    barkConfig = barkConfig,
+                )
             }
             regist { scope ->
                 MessageNotification(
@@ -46,6 +60,7 @@ object InstanceCenter {
         }
         notification = DIManager.getDIInstance().get()
         barkNotifier = DIManager.getDIInstance().get()
+        callSessionManager = DIManager.getDIInstance().get()
         logger.info(
             "Application dependencies initialized: barkEnabled={}, barkHost={}",
             barkConfig != null,
@@ -55,8 +70,10 @@ object InstanceCenter {
 
     fun close() {
         notification?.close()
+        callSessionManager?.close()
         (barkNotifier as? AutoCloseable)?.close()
         notification = null
+        callSessionManager = null
         barkNotifier = null
         logger.info("Application dependencies closed")
     }
