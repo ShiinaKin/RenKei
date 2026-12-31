@@ -123,7 +123,7 @@ constructor(
         script: String,
     ) {
         // Ignore broken pipe if su exits immediately upon denying permission.
-        runCatching {
+        try {
             process.outputStream.bufferedWriter().use { writer ->
                 writer.write(script)
                 if (!script.endsWith('\n')) {
@@ -132,6 +132,8 @@ constructor(
                 writer.write("exit $?\n")
                 writer.flush()
             }
+        } catch (_: IOException) {
+            // Broken pipe is expected when su terminates immediately.
         }
     }
 

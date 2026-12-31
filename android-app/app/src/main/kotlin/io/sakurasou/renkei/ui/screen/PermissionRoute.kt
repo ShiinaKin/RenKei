@@ -3,6 +3,7 @@
 package io.sakurasou.renkei.ui.screen
 
 import android.app.role.RoleManager
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -100,7 +101,11 @@ private fun openKsuManager(
 ) {
     val launchIntent = packageName?.let { context.packageManager.getLaunchIntentForPackage(it) } ?: return
     launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    runCatching { context.startActivity(launchIntent) }
+    try {
+        context.startActivity(launchIntent)
+    } catch (_: ActivityNotFoundException) {
+        // Ignore if the manager app was uninstalled between check and click.
+    }
 }
 
 private fun openAppSettings(context: Context) {
