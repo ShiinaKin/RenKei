@@ -16,6 +16,7 @@ class AppSettingsSerializerTest {
                     serverPort = 8443,
                     identifier = "test-device",
                     token = "test-token",
+                    rootKeepAliveEnabled = true,
                 )
             val output = ByteArrayOutputStream()
 
@@ -49,5 +50,6 @@ class AppSettingsSerializerTest {
             assertEquals(443, settings.serverPort)
             assertEquals("test-device", settings.identifier)
             assertEquals("", settings.token)
+            assertEquals(false, settings.rootKeepAliveEnabled)
         }
 }

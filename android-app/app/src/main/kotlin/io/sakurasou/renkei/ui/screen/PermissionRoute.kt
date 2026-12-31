@@ -78,12 +78,29 @@ fun PermissionRoute(viewModel: PermissionViewModel = hiltViewModel()) {
                     }
                 }
 
+                PermissionAction.CheckRootAccess -> {
+                    viewModel.checkRootAccess()
+                }
+
+                PermissionAction.OpenKsuManager -> {
+                    openKsuManager(context, uiState.rootAccess.installedKsuManagerPackage)
+                }
+
                 PermissionAction.OpenAppSettings -> {
                     openAppSettings(context)
                 }
             }
         },
     )
+}
+
+private fun openKsuManager(
+    context: Context,
+    packageName: String?,
+) {
+    val launchIntent = packageName?.let { context.packageManager.getLaunchIntentForPackage(it) } ?: return
+    launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    runCatching { context.startActivity(launchIntent) }
 }
 
 private fun openAppSettings(context: Context) {

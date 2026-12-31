@@ -202,8 +202,15 @@ constructor(
                 username = username,
                 password = password,
             )
-        val persistedSettings = settings.copy(token = token)
-        settingsRepository.update(persistedSettings)
+        var persistedSettings = settings.copy(token = token)
+        settingsRepository.update { current ->
+            current.copy(
+                serverAddress = settings.serverAddress,
+                serverPort = settings.serverPort,
+                identifier = settings.identifier,
+                token = token,
+            ).also { persistedSettings = it }
+        }
         return RegistrationResult(token, persistedSettings, keyInfo)
     }
 

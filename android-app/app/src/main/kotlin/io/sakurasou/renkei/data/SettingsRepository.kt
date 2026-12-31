@@ -39,4 +39,12 @@ constructor(
     suspend fun update(settings: AppSettings) {
         dataStore.updateData { settings }
     }
+
+    suspend fun update(transform: (AppSettings) -> AppSettings) {
+        dataStore.updateData(transform)
+    }
+
+    suspend fun setRootKeepAliveEnabled(enabled: Boolean) {
+        dataStore.updateData { current -> current.copy(rootKeepAliveEnabled = enabled) }
+    }
 }

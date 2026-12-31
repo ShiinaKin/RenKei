@@ -5,6 +5,7 @@ package io.sakurasou.renkei.ui.screen
 import android.annotation.SuppressLint
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -17,6 +18,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
@@ -33,17 +35,43 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import io.sakurasou.renkei.R
 import io.sakurasou.renkei.call.IncomingCallReceipt
+import io.sakurasou.renkei.consumer.DaemonService
+import io.sakurasou.renkei.root.KeepAliveDiagnostics
+import io.sakurasou.renkei.root.RootAccessInfo
+import io.sakurasou.renkei.root.RootAccessState
+import io.sakurasou.renkei.root.RootProvider
 import io.sakurasou.renkei.sms.SmsReceipt
+import io.sakurasou.renkei.ui.component.RootKeepAliveSection
 import io.sakurasou.renkei.ui.viewmodel.HomeUiState
+import io.sakurasou.renkei.ui.viewmodel.RootKeepAliveUiState
 import java.text.DateFormat
 import java.util.Date
 import java.util.Properties
+
+private const val MILLIS_PER_SECOND = 1_000L
+
+sealed interface HomeAction {
+    data class SetServiceEnabled(
+        val enabled: Boolean,
+    ) : HomeAction
+
+    data class SetRootKeepAliveEnabled(
+        val enabled: Boolean,
+    ) : HomeAction
+
+    data object ReapplyRootKeepAlive : HomeAction
+
+    data object RefreshKeepAliveDiagnostics : HomeAction
+
+    data object SendSimulatedNotification : HomeAction
+}
 
 @SuppressLint("UnusedMaterial3ScaffoldPaddingParameter")
 @Composable
 fun HomeScreen(
     uiState: HomeUiState,
-    onSendSimulatedNotification: () -> Unit = {},
+    serviceState: DaemonService.State = DaemonService.State.STOPPED,
+    onAction: (HomeAction) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     Scaffold(modifier = modifier.fillMaxSize()) {
@@ -55,19 +83,69 @@ fun HomeScreen(
                     .fillMaxSize(),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
+            ForwardingCard(
+                serviceState = serviceState,
+                rootKeepAlive = uiState.rootKeepAlive,
+                onAction = onAction,
+            )
             SmsMoniterStatusCard(uiState.latestSms)
             IncomingCallMoniterStatusCard(uiState.latestIncomingCall)
             SimulatedNotificationCard(
                 isSending = uiState.isSendingSimulatedNotification,
                 message = uiState.simulatedNotificationMessage,
                 isError = uiState.isSimulatedNotificationError,
-                onSend = onSendSimulatedNotification,
+                onSend = { onAction(HomeAction.SendSimulatedNotification) },
             )
             HorizontalDivider(
                 thickness = 1.dp,
                 color = MaterialTheme.colorScheme.outline,
             )
             RightAndAbout()
+        }
+    }
+}
+
+@Composable
+private fun ForwardingCard(
+    serviceState: DaemonService.State,
+    rootKeepAlive: RootKeepAliveUiState,
+    onAction: (HomeAction) -> Unit,
+) {
+    val running = serviceState == DaemonService.State.RUNNING
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("转发守护", style = MaterialTheme.typography.titleMedium)
+                Switch(
+                    checked = running,
+                    onCheckedChange = { onAction(HomeAction.SetServiceEnabled(it)) },
+                )
+            }
+            Text(
+                text =
+                    when (serviceState) {
+                        DaemonService.State.RUNNING -> "守护中，每 30 秒检查待发队列。关闭守护不会关闭转发。"
+                        DaemonService.State.STOPPED -> "开启后显示常驻通知，定时重试向已配置的服务器转发短信和来电提醒。"
+                        DaemonService.State.NOTIFICATIONS_DISABLED ->
+                            "请在系统设置中允许 RenKei 通知并开启「转发守护」通知类别，然后重试。"
+                        DaemonService.State.START_FAILED -> "无法启动守护，请检查系统后台运行限制后重试。"
+                    },
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            HorizontalDivider()
+            RootKeepAliveSection(
+                state = rootKeepAlive,
+                onToggle = { onAction(HomeAction.SetRootKeepAliveEnabled(it)) },
+                onReapply = { onAction(HomeAction.ReapplyRootKeepAlive) },
+                onRefresh = { onAction(HomeAction.RefreshKeepAliveDiagnostics) },
+            )
         }
     }
 }
@@ -250,6 +328,7 @@ private fun IncomingCallReceipt?.description(): String =
 @Composable
 private fun HomeScreenPreview() {
     HomeScreen(
+        serviceState = DaemonService.State.RUNNING,
         uiState =
             HomeUiState(
                 latestSms =
@@ -261,6 +340,29 @@ private fun HomeScreenPreview() {
                     IncomingCallReceipt(
                         receivedAtEpochMillis = System.currentTimeMillis(),
                         callerNumber = "+86 138 0000 0000",
+                    ),
+                rootKeepAlive =
+                    RootKeepAliveUiState(
+                        enabled = true,
+                        diagnostics =
+                            KeepAliveDiagnostics(
+                                rootAccess =
+                                    RootAccessInfo(
+                                        state = RootAccessState.GRANTED,
+                                        provider = RootProvider.KERNEL_SU,
+                                        version = "ksud 1.0.5",
+                                    ),
+                                scriptInstalled = true,
+                                scriptVersion = 1,
+                                watchdogRunning = true,
+                                watchdogPid = 4210,
+                                dozeWhitelisted = true,
+                                standbyBucket = "10",
+                                oomScoreAdj = -900,
+                                daemonServiceRunning = true,
+                                reviveCount = 1,
+                                lastHeartbeatEpochSeconds = System.currentTimeMillis() / MILLIS_PER_SECOND,
+                            ),
                     ),
             ),
     )
