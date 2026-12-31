@@ -1,0 +1,6 @@
+id=renkei_privapp
+name=RenKei Privileged Call Audio
+version=v1.0.0
+versionCode=1
+author=Shiina Kin
+description=Installs RenKei as a privileged system app to unlock CAPTURE_AUDIO_OUTPUT and Telephony Tx (incall_music_uplink) direct voice forwarding.
