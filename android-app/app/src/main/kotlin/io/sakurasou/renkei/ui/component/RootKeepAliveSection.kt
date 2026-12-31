@@ -6,14 +6,10 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Switch
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import io.sakurasou.renkei.root.KeepAliveDiagnostics
 import io.sakurasou.renkei.root.RootAccessInfo
@@ -22,6 +18,11 @@ import io.sakurasou.renkei.root.RootProvider
 import io.sakurasou.renkei.ui.viewmodel.RootKeepAliveUiState
 import java.text.DateFormat
 import java.util.Date
+import top.yukonga.miuix.kmp.basic.ButtonDefaults
+import top.yukonga.miuix.kmp.basic.Text
+import top.yukonga.miuix.kmp.basic.TextButton
+import top.yukonga.miuix.kmp.preference.SwitchPreference
+import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 private const val MILLIS_PER_SECOND = 1_000L
 
@@ -33,61 +34,44 @@ fun RootKeepAliveSection(
     onRefresh: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Column(
-        modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        RootKeepAliveHeader(state = state, onToggle = onToggle)
-        Text(
-            text = state.guidanceText(),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        KeepAliveDiagnosticsSummary(diagnostics = state.diagnostics)
-        state.message?.let { feedback ->
-            Text(
-                text = feedback,
-                color =
-                    if (state.isError) {
-                        MaterialTheme.colorScheme.error
-                    } else {
-                        MaterialTheme.colorScheme.primary
-                    },
-                style = MaterialTheme.typography.bodySmall,
-            )
-        }
-        RootKeepAliveActions(
-            enabled = state.enabled,
-            isBusy = state.isBusy,
-            onReapply = onReapply,
-            onRefresh = onRefresh,
-        )
-    }
-}
-
-@Composable
-private fun RootKeepAliveHeader(
-    state: RootKeepAliveUiState,
-    onToggle: (Boolean) -> Unit,
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text("KSU Root 保活", style = MaterialTheme.typography.titleSmall)
-            Text(
-                text = state.statusBadgeText(),
-                style = MaterialTheme.typography.bodySmall,
-                color = state.statusBadgeColor(),
-            )
-        }
-        Switch(
+    Column(modifier = modifier.fillMaxWidth()) {
+        SwitchPreference(
+            title = "KSU Root 保活",
+            summary = state.guidanceText(),
             checked = state.enabled,
             enabled = !state.isBusy,
             onCheckedChange = onToggle,
         )
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "状态：${state.statusBadgeText()}",
+                style = MiuixTheme.textStyles.body2,
+                fontWeight = FontWeight.Medium,
+                color = state.statusBadgeColor(),
+            )
+            KeepAliveDiagnosticsSummary(diagnostics = state.diagnostics)
+            state.message?.let { feedback ->
+                Text(
+                    text = feedback,
+                    style = MiuixTheme.textStyles.footnote1,
+                    color =
+                        if (state.isError) {
+                            MiuixTheme.colorScheme.error
+                        } else {
+                            MiuixTheme.colorScheme.primary
+                        },
+                )
+            }
+            RootKeepAliveActions(
+                enabled = state.enabled,
+                isBusy = state.isBusy,
+                onReapply = onReapply,
+                onRefresh = onRefresh,
+            )
+        }
     }
 }
 
@@ -100,23 +84,23 @@ private fun RootKeepAliveActions(
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         if (enabled) {
-            OutlinedButton(
+            TextButton(
+                text = if (isBusy) "处理中…" else "重新应用策略",
                 onClick = onReapply,
                 enabled = !isBusy,
-            ) {
-                Text(if (isBusy) "处理中…" else "重新应用策略")
-            }
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.textButtonColorsPrimary(),
+            )
         }
         TextButton(
+            text = if (isBusy) "检测中…" else "刷新诊断",
             onClick = onRefresh,
             enabled = !isBusy,
-        ) {
-            Text(if (isBusy) "检测中…" else "刷新诊断")
-        }
+            modifier = Modifier.weight(1f),
+        )
     }
 }
 
@@ -125,9 +109,9 @@ private fun KeepAliveDiagnosticsSummary(diagnostics: KeepAliveDiagnostics) {
     val root = diagnostics.rootAccess
     if (root.state == RootAccessState.CHECKING) {
         Text(
-            text = "诊断状态：正在检测 KernelSU Root 环境…",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.secondary,
+            text = "正在检测 KernelSU Root 环境…",
+            style = MiuixTheme.textStyles.footnote1,
+            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
         )
         return
     }
@@ -137,8 +121,8 @@ private fun KeepAliveDiagnosticsSummary(diagnostics: KeepAliveDiagnostics) {
         diagnostics.summaryLines().forEach { line ->
             Text(
                 text = line,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MiuixTheme.textStyles.footnote1,
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
             )
         }
     }
@@ -158,21 +142,22 @@ private fun RootKeepAliveUiState.statusBadgeText(): String =
 @Composable
 private fun RootKeepAliveUiState.statusBadgeColor() =
     when {
-        isBusy || diagnostics.rootAccess.state == RootAccessState.CHECKING -> MaterialTheme.colorScheme.secondary
-        enabled && diagnostics.watchdogRunning -> MaterialTheme.colorScheme.primary
-        enabled -> MaterialTheme.colorScheme.error
-        diagnostics.rootAccess.isGranted -> MaterialTheme.colorScheme.secondary
-        else -> MaterialTheme.colorScheme.error
+        isBusy || diagnostics.rootAccess.state == RootAccessState.CHECKING ->
+            MiuixTheme.colorScheme.onSurfaceVariantSummary
+        enabled && diagnostics.watchdogRunning -> MiuixTheme.colorScheme.primary
+        enabled -> MiuixTheme.colorScheme.error
+        diagnostics.rootAccess.isGranted -> MiuixTheme.colorScheme.onSurfaceVariantSummary
+        else -> MiuixTheme.colorScheme.error
     }
 
 private fun RootKeepAliveUiState.guidanceText(): String =
     when {
         enabled ->
-            "已写入 /data/adb/service.d 守护脚本并应用 Doze/AppOps/OOM 策略，支持开机自启与被杀拉活；手动关闭转发守护时将同步关闭。"
+            "已配置 Doze/AppOps/OOM 策略并安装 /data/adb/service.d 守护脚本；关闭转发守护时将同步关闭。"
         diagnostics.rootAccess.isGranted ->
-            "开启后将自动配置 Doze 与 AppOps 白名单、提升进程 OOM 优先级，并在 /data/adb/service.d 安装开机与拉活守护脚本。"
+            "通过 KernelSU 写入开机与被杀拉活守护脚本，并豁免 Doze 限制与 LMK 查杀。"
         else ->
-            "需先在 KernelSU 管理器「超级用户」中为 RenKei 授权（可在「权限」页快捷跳转并检测），再开启 Root 保活。"
+            "需先在 KernelSU「超级用户」中为 RenKei 授权（可在「权限」页快捷跳转）。"
     }
 
 private fun KeepAliveDiagnostics.summaryLines(): List<String> =

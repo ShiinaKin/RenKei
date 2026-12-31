@@ -6,24 +6,13 @@ import android.provider.Settings
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -34,19 +23,38 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import io.sakurasou.renkei.ui.component.RegenerateKeyDialog
+import io.sakurasou.renkei.ui.component.RegistrationDialog
+import io.sakurasou.renkei.ui.theme.RenKeiTheme
 import io.sakurasou.renkei.ui.viewmodel.SettingsUiState
-import kotlin.text.ifEmpty
+import top.yukonga.miuix.kmp.basic.BasicComponent
+import top.yukonga.miuix.kmp.basic.ButtonDefaults
+import top.yukonga.miuix.kmp.basic.Card
+import top.yukonga.miuix.kmp.basic.InfiniteProgressIndicator
+import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
+import top.yukonga.miuix.kmp.basic.Scaffold
+import top.yukonga.miuix.kmp.basic.SmallTitle
+import top.yukonga.miuix.kmp.basic.Text
+import top.yukonga.miuix.kmp.basic.TextButton
+import top.yukonga.miuix.kmp.basic.TextField
+import top.yukonga.miuix.kmp.basic.TopAppBar
+import top.yukonga.miuix.kmp.theme.MiuixTheme
+import top.yukonga.miuix.kmp.utils.overScrollVertical
+import top.yukonga.miuix.kmp.utils.scrollEndHaptic
 
 @Composable
 fun SettingsScreen(
     uiState: SettingsUiState,
     onAction: (SettingsAction) -> Unit,
     modifier: Modifier = Modifier,
+    bottomBarPadding: Dp = 0.dp,
 ) {
     var showRegenerateKeyDialog by rememberSaveable { mutableStateOf(false) }
     var showRegistrationDialog by rememberSaveable { mutableStateOf(false) }
@@ -64,7 +72,7 @@ fun SettingsScreen(
             modifier = modifier.fillMaxSize(),
             contentAlignment = Alignment.Center,
         ) {
-            CircularProgressIndicator()
+            InfiniteProgressIndicator()
         }
         return
     }
@@ -78,159 +86,94 @@ fun SettingsScreen(
     SettingsContent(
         uiState = uiState,
         machineID = machineID,
+        bottomBarPadding = bottomBarPadding,
         onAction = onAction,
         onRequestRegistration = { showRegistrationDialog = true },
         onRequestRegenerate = { showRegenerateKeyDialog = true },
         modifier = modifier,
     )
 
-    if (showRegenerateKeyDialog) {
-        RegenerateKeyDialog(
-            onConfirm = {
-                showRegenerateKeyDialog = false
-                onAction(SettingsAction.RegenerateKeyPair)
-            },
-            onDismiss = { showRegenerateKeyDialog = false },
-        )
-    }
+    RegenerateKeyDialog(
+        show = showRegenerateKeyDialog,
+        onConfirm = {
+            showRegenerateKeyDialog = false
+            onAction(SettingsAction.RegenerateKeyPair)
+        },
+        onDismiss = { showRegenerateKeyDialog = false },
+    )
 
-    if (showRegistrationDialog) {
-        RegistrationDialog(
-            onConfirm = { username, password ->
-                showRegistrationDialog = false
-                onAction(SettingsAction.Register(username, password))
-            },
-            onDismiss = { showRegistrationDialog = false },
-        )
-    }
+    RegistrationDialog(
+        show = showRegistrationDialog,
+        onConfirm = { username, password ->
+            showRegistrationDialog = false
+            onAction(SettingsAction.Register(username, password))
+        },
+        onDismiss = { showRegistrationDialog = false },
+    )
 }
 
 @Composable
+@Suppress("LongParameterList")
 private fun SettingsContent(
     uiState: SettingsUiState,
     machineID: String,
+    bottomBarPadding: Dp,
     onAction: (SettingsAction) -> Unit,
     onRequestRegistration: () -> Unit,
     onRequestRegenerate: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Column(
-        modifier = modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        val cardModifier = Modifier.fillMaxWidth()
-        MachineIDCard(machineID, cardModifier)
-        HorizontalDivider(modifier = Modifier.padding(vertical = 16.dp))
-        ServerConfigCard(uiState, onAction, onRequestRegistration, cardModifier)
-        HorizontalDivider(modifier = Modifier.padding(vertical = 16.dp))
-        EncryptConfigCard(uiState, onRequestRegenerate, cardModifier)
-        HorizontalDivider(modifier = Modifier.padding(vertical = 16.dp))
-        CryptoTestCard(uiState, onAction, cardModifier)
-    }
-}
-
-@Composable
-private fun RegistrationDialog(
-    onConfirm: (username: String, password: String) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    var username by remember { mutableStateOf("") }
-    var password by remember { mutableStateOf("") }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("注册设备") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = "请输入服务器的 Basic 鉴权信息。鉴权信息仅用于本次注册，不会保存。",
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                OutlinedTextField(
-                    value = username,
-                    onValueChange = { username = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    label = { Text("用户名") },
-                    singleLine = true,
-                )
-                OutlinedTextField(
-                    value = password,
-                    onValueChange = { password = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    label = { Text("密码") },
-                    visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                    singleLine = true,
-                )
-            }
+    val scrollBehavior = MiuixScrollBehavior()
+    Scaffold(
+        modifier = modifier.fillMaxSize(),
+        topBar = {
+            TopAppBar(
+                title = "应用设置",
+                scrollBehavior = scrollBehavior,
+            )
         },
-        confirmButton = {
-            TextButton(
-                onClick = { onConfirm(username, password) },
-                enabled = username.isNotBlank() && password.isNotBlank(),
-            ) {
-                Text("注册")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("取消")
-            }
-        },
-    )
-}
-
-@Composable
-private fun RegenerateKeyDialog(
-    onConfirm: () -> Unit,
-    onDismiss: () -> Unit,
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("重新生成密钥对？") },
-        text = { Text("旧私钥将无法恢复，也将无法解密由旧公钥加密的数据。若设备已注册，生成后会自动同步新公钥。") },
-        confirmButton = {
-            TextButton(onClick = onConfirm) {
-                Text("重新生成")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("取消")
-            }
-        },
-    )
-}
-
-@Composable
-private fun MachineIDCard(
-    machineID: String,
-    modifier: Modifier = Modifier,
-) {
-    Card(modifier = modifier) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) { innerPadding ->
+        LazyColumn(
+            modifier =
+                Modifier
+                    .fillMaxSize()
+                    .scrollEndHaptic()
+                    .overScrollVertical()
+                    .nestedScroll(scrollBehavior.nestedScrollConnection),
+            contentPadding =
+                PaddingValues(
+                    top = innerPadding.calculateTopPadding() + 4.dp,
+                    bottom = bottomBarPadding + 24.dp,
+                ),
         ) {
-            Text(
-                text = "设备标识",
-                style = MaterialTheme.typography.titleMedium,
-            )
-            Text(
-                text = "由 Android 系统提供，用于在服务器中识别当前设备。",
-                style = MaterialTheme.typography.bodySmall,
-            )
-            OutlinedTextField(
-                value = machineID.ifBlank { "不可用" },
-                onValueChange = {},
-                modifier = Modifier.fillMaxWidth(),
-                label = { Text("ANDROID_ID") },
-                readOnly = true,
-                singleLine = true,
-            )
+            item {
+                SmallTitle("设备标识")
+                Card(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+                    BasicComponent(
+                        title = "ANDROID_ID",
+                        summary = machineID.ifBlank { "不可用" },
+                    )
+                }
+            }
+            item {
+                SmallTitle("服务器配置")
+                ServerConfigCard(
+                    uiState = uiState,
+                    onAction = onAction,
+                    onRequestRegistration = onRequestRegistration,
+                )
+            }
+            item {
+                SmallTitle("端到端加密")
+                EncryptConfigCard(
+                    uiState = uiState,
+                    onRequestRegenerate = onRequestRegenerate,
+                )
+            }
+            item {
+                SmallTitle("加解密测试")
+                CryptoTestCard(uiState = uiState, onAction = onAction)
+            }
         }
     }
 }
@@ -240,64 +183,156 @@ private fun ServerConfigCard(
     uiState: SettingsUiState,
     onAction: (SettingsAction) -> Unit,
     onRequestRegistration: () -> Unit,
-    modifier: Modifier = Modifier,
 ) {
-    Card(modifier = modifier) {
+    Card(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
         Column(
             modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text(
-                text = "服务器配置",
-                style = MaterialTheme.typography.titleMedium,
-            )
-            OutlinedTextField(
+            TextField(
                 value = uiState.serverAddress,
                 onValueChange = { onAction(SettingsAction.ChangeServerAddress(it)) },
                 modifier = Modifier.fillMaxWidth(),
-                label = { Text("地址") },
-                placeholder = { Text("https://example.com") },
-                supportingText = uiState.serverAddressError?.let { error -> { Text(error) } },
-                isError = uiState.serverAddressError != null,
+                label = "服务器地址（例如 https://example.com）",
                 enabled = !uiState.isServerOperationInProgress,
                 singleLine = true,
             )
-            OutlinedTextField(
+            uiState.serverAddressError?.let { error ->
+                Text(text = error, style = MiuixTheme.textStyles.footnote1, color = MiuixTheme.colorScheme.error)
+            }
+            TextField(
                 value = uiState.serverPort,
                 onValueChange = { onAction(SettingsAction.ChangeServerPort(it)) },
                 modifier = Modifier.fillMaxWidth(),
-                label = { Text("端口") },
-                supportingText = uiState.serverPortError?.let { error -> { Text(error) } },
-                isError = uiState.serverPortError != null,
+                label = "端口",
                 enabled = !uiState.isServerOperationInProgress,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 singleLine = true,
             )
+            uiState.serverPortError?.let { error ->
+                Text(text = error, style = MiuixTheme.textStyles.footnote1, color = MiuixTheme.colorScheme.error)
+            }
+            Text(
+                text = "状态：${uiState.registrationStatusText()}",
+                style = MiuixTheme.textStyles.body2,
+                fontWeight = FontWeight.Medium,
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+            )
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text(
-                    text = "状态：${uiState.registrationStatusText()}",
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-                Spacer(modifier = Modifier.weight(1f))
                 if (uiState.hasRegistration && !uiState.isDirty) {
-                    OutlinedButton(
+                    TextButton(
+                        text = if (uiState.isTestingServer) "测试中…" else "测试连接",
                         onClick = { onAction(SettingsAction.TestServer) },
                         enabled = !uiState.isServerOperationInProgress,
-                    ) {
-                        Text(if (uiState.isTestingServer) "测试中…" else "测试")
-                    }
+                        modifier = Modifier.weight(1f),
+                    )
                 }
-                Button(
+                TextButton(
+                    text = if (uiState.isRegistering) "注册中…" else "注册设备",
                     onClick = onRequestRegistration,
                     enabled = !uiState.isServerOperationInProgress,
-                ) {
-                    Text(if (uiState.isRegistering) "注册中…" else "注册")
-                }
+                    modifier = Modifier.weight(1f),
+                    colors = ButtonDefaults.textButtonColorsPrimary(),
+                )
             }
+        }
+    }
+}
+
+@Composable
+private fun EncryptConfigCard(
+    uiState: SettingsUiState,
+    onRequestRegenerate: () -> Unit,
+) {
+    Card(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text =
+                    if (uiState.hasKeyPair) {
+                        "私钥已安全保存在 Android Keystore 中，不可导出。"
+                    } else {
+                        "尚未生成密钥对。"
+                    },
+                style = MiuixTheme.textStyles.body2,
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+            )
+            TextField(
+                value = uiState.publicKey,
+                onValueChange = {},
+                modifier = Modifier.fillMaxWidth(),
+                label = "公钥（Base64）",
+                readOnly = true,
+                minLines = 3,
+                maxLines = 5,
+            )
+            TextButton(
+                text = if (uiState.isCryptoBusy) "处理中…" else "重新生成密钥",
+                onClick = onRequestRegenerate,
+                enabled = !uiState.isServerOperationInProgress,
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.textButtonColorsPrimary(),
+            )
+        }
+    }
+}
+
+@Composable
+private fun CryptoTestCard(
+    uiState: SettingsUiState,
+    onAction: (SettingsAction) -> Unit,
+) {
+    Card(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = "加密后可直接点击解密验证，也可以粘贴 Base64 密文后解密。",
+                style = MiuixTheme.textStyles.footnote1,
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+            )
+            TextField(
+                value = uiState.testContent,
+                onValueChange = { onAction(SettingsAction.ChangeTestContent(it)) },
+                modifier = Modifier.fillMaxWidth(),
+                label = "待测试内容",
+                enabled = !uiState.isCryptoBusy,
+                minLines = 2,
+                maxLines = 4,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                TextButton(
+                    text = "加密",
+                    onClick = { onAction(SettingsAction.EncryptTestContent) },
+                    enabled = uiState.hasKeyPair && !uiState.isCryptoBusy,
+                    modifier = Modifier.weight(1f),
+                    colors = ButtonDefaults.textButtonColorsPrimary(),
+                )
+                TextButton(
+                    text = "解密",
+                    onClick = { onAction(SettingsAction.DecryptTestContent) },
+                    enabled = uiState.hasKeyPair && !uiState.isCryptoBusy,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            TextField(
+                value = uiState.testResult.ifEmpty { "暂无结果" },
+                onValueChange = {},
+                modifier = Modifier.fillMaxWidth(),
+                label = "结果",
+                readOnly = true,
+                minLines = 2,
+                maxLines = 5,
+            )
         }
     }
 }
@@ -316,130 +351,22 @@ private fun SettingsUiState.registrationStatusText(): String =
         else -> "未注册"
     }
 
-@Composable
-private fun EncryptConfigCard(
-    uiState: SettingsUiState,
-    onRequestRegenerate: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Card(modifier = modifier) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Text(
-                text = "加密配置",
-                style = MaterialTheme.typography.titleMedium,
-            )
-            Text(
-                text =
-                if (uiState.hasKeyPair) {
-                    "私钥已安全保存在 Android Keystore 中，不可导出。"
-                } else {
-                    "尚未生成密钥对。"
-                },
-                style = MaterialTheme.typography.bodyMedium,
-            )
-            OutlinedTextField(
-                value = uiState.publicKey,
-                onValueChange = {},
-                modifier = Modifier.fillMaxWidth(),
-                label = { Text("公钥（Base64）") },
-                placeholder = { Text("生成密钥对后显示") },
-                readOnly = true,
-                minLines = 3,
-                maxLines = 5,
-            )
-            Row(
-                modifier = Modifier.align(Alignment.End),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Button(
-                    onClick = onRequestRegenerate,
-                    enabled =
-                        !uiState.isCryptoBusy &&
-                            !uiState.isRegistering &&
-                            !uiState.isTestingServer,
-                ) {
-                    Text(if (uiState.isCryptoBusy) "处理中…" else "重新生成密钥")
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun CryptoTestCard(
-    uiState: SettingsUiState,
-    onAction: (SettingsAction) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Card(modifier = modifier) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Text(
-                text = "加密/解密测试",
-                style = MaterialTheme.typography.titleMedium,
-            )
-            Text(
-                text = "加密后可直接点击解密验证；也可以粘贴 Base64 密文后解密。",
-                style = MaterialTheme.typography.bodySmall,
-            )
-            OutlinedTextField(
-                value = uiState.testContent,
-                onValueChange = { onAction(SettingsAction.ChangeTestContent(it)) },
-                modifier = Modifier.fillMaxWidth(),
-                label = { Text("内容") },
-                enabled = !uiState.isCryptoBusy,
-                minLines = 3,
-            )
-            Row(
-                modifier = Modifier.align(Alignment.End),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Button(
-                    onClick = { onAction(SettingsAction.EncryptTestContent) },
-                    enabled = uiState.hasKeyPair && !uiState.isCryptoBusy,
-                ) {
-                    Text("加密")
-                }
-                Button(
-                    onClick = { onAction(SettingsAction.DecryptTestContent) },
-                    enabled = uiState.hasKeyPair && !uiState.isCryptoBusy,
-                ) {
-                    Text("解密")
-                }
-            }
-            OutlinedTextField(
-                value = uiState.testResult.ifEmpty { "暂无结果" },
-                onValueChange = {},
-                modifier = Modifier.fillMaxWidth(),
-                label = { Text("结果") },
-                placeholder = { Text("生成密钥对后显示") },
-                readOnly = true,
-                minLines = 3,
-                maxLines = 5,
-            )
-        }
-    }
-}
-
 @Preview(showBackground = true)
 @Composable
 @Suppress("UnusedPrivateFunction")
 private fun SettingsScreenPreview() {
-    SettingsScreen(
-        uiState =
-        SettingsUiState(
-            isLoading = false,
-            serverAddress = "https://example.com",
-            serverPort = "443",
-            identifier = "my-phone",
-            hasKeyPair = true,
-            publicKey = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A...",
-        ),
-        onAction = {},
-    )
+    RenKeiTheme {
+        SettingsScreen(
+            uiState =
+                SettingsUiState(
+                    isLoading = false,
+                    serverAddress = "https://example.com",
+                    serverPort = "443",
+                    identifier = "my-phone",
+                    hasKeyPair = true,
+                    publicKey = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A...",
+                ),
+            onAction = {},
+        )
+    }
 }

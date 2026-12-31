@@ -1,7 +1,5 @@
 import com.android.sdklib.AndroidVersion.VersionCodes
-import jdk.internal.jshell.debug.InternalDebugControl.release
 import org.gradle.kotlin.dsl.detektPlugins
-import java.lang.module.ModuleFinder.compose
 import java.time.LocalDateTime
 import java.time.ZoneId
 
@@ -18,7 +16,7 @@ android {
     namespace = "io.sakurasou.renkei"
     compileSdk {
         version =
-            release(VersionCodes.BAKLAVA) {
+            release(37) {
                 minorApiLevel = 1
             }
     }
@@ -74,15 +72,13 @@ dependencies {
     implementation(libs.androidx.navigation3.runtime)
     implementation(libs.androidx.navigation3.ui)
 
-    implementation(libs.androidx.material3.adaptive)
-    implementation(libs.androidx.material3.adaptive.layout)
-    // implementation(libs.androidx.material3.adaptive.navigation3)
-
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.ui.graphics)
     implementation(libs.androidx.compose.ui.tooling.preview)
-    implementation(libs.androidx.compose.material3)
+    implementation(libs.miuix.ui)
+    implementation(libs.miuix.preference)
+    implementation(libs.miuix.icons)
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)

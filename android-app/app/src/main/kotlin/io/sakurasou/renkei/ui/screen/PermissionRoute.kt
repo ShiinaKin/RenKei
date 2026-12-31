@@ -15,6 +15,8 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -24,7 +26,10 @@ import io.sakurasou.renkei.ui.viewmodel.PermissionViewModel
 
 @Composable
 @Suppress("LongMethod")
-fun PermissionRoute(viewModel: PermissionViewModel = hiltViewModel()) {
+fun PermissionRoute(
+    bottomBarPadding: Dp = 0.dp,
+    viewModel: PermissionViewModel = hiltViewModel(),
+) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val roleManager = remember(context) { context.getSystemService(RoleManager::class.java) }
@@ -54,6 +59,7 @@ fun PermissionRoute(viewModel: PermissionViewModel = hiltViewModel()) {
 
     PermissionStatusScreen(
         uiState = uiState,
+        bottomBarPadding = bottomBarPadding,
         onAction = { action ->
             when (action) {
                 is PermissionAction.RequestPermission -> {
@@ -79,17 +85,10 @@ fun PermissionRoute(viewModel: PermissionViewModel = hiltViewModel()) {
                     }
                 }
 
-                PermissionAction.CheckRootAccess -> {
-                    viewModel.checkRootAccess()
-                }
-
-                PermissionAction.OpenKsuManager -> {
+                PermissionAction.CheckRootAccess -> viewModel.checkRootAccess()
+                PermissionAction.OpenKsuManager ->
                     openKsuManager(context, uiState.rootAccess.installedKsuManagerPackage)
-                }
-
-                PermissionAction.OpenAppSettings -> {
-                    openAppSettings(context)
-                }
+                PermissionAction.OpenAppSettings -> openAppSettings(context)
             }
         },
     )

@@ -2,29 +2,19 @@
 
 package io.sakurasou.renkei.ui.navigation
 
-import androidx.annotation.DrawableRes
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.lifecycle.viewmodel.navigation3.rememberViewModelStoreNavEntryDecorator
 import androidx.navigation3.runtime.NavKey
 import androidx.navigation3.runtime.entryProvider
 import androidx.navigation3.runtime.rememberNavBackStack
 import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
 import androidx.navigation3.ui.NavDisplay
-import io.sakurasou.renkei.R
 import io.sakurasou.renkei.ui.navigation.BottomDestination.HomeDestination
 import io.sakurasou.renkei.ui.navigation.BottomDestination.PermissionsDestination
 import io.sakurasou.renkei.ui.navigation.BottomDestination.SettingsDestination
@@ -32,22 +22,27 @@ import io.sakurasou.renkei.ui.screen.HomeRoute
 import io.sakurasou.renkei.ui.screen.PermissionRoute
 import io.sakurasou.renkei.ui.screen.SettingsRoute
 import kotlinx.serialization.Serializable
-import kotlin.math.roundToInt
+import top.yukonga.miuix.kmp.basic.NavigationBar
+import top.yukonga.miuix.kmp.basic.NavigationBarDisplayMode
+import top.yukonga.miuix.kmp.basic.NavigationBarItem
+import top.yukonga.miuix.kmp.basic.Scaffold
+import top.yukonga.miuix.kmp.icon.MiuixIcons
+import top.yukonga.miuix.kmp.icon.extended.Home
+import top.yukonga.miuix.kmp.icon.extended.Lock
+import top.yukonga.miuix.kmp.icon.extended.Settings
 
 @Serializable
 private sealed class BottomDestination(
-    val route: String,
     val label: String,
-    @param:DrawableRes val icon: Int,
 ) : NavKey {
     @Serializable
-    data object HomeDestination : BottomDestination("HomeRoute", "主页", R.drawable.ic_home)
+    data object HomeDestination : BottomDestination("主页")
 
     @Serializable
-    data object PermissionsDestination : BottomDestination("PermissionsRoute", "权限", R.drawable.ic_security)
+    data object PermissionsDestination : BottomDestination("权限")
 
     @Serializable
-    data object SettingsDestination : BottomDestination("SettingRoute", "设置", R.drawable.ic_settings)
+    data object SettingsDestination : BottomDestination("设置")
 }
 
 private val bottomDestinations: List<BottomDestination> =
@@ -57,46 +52,45 @@ private val bottomDestinations: List<BottomDestination> =
         SettingsDestination,
     )
 
-@OptIn(ExperimentalMaterial3Api::class)
+private fun BottomDestination.icon(): ImageVector =
+    when (this) {
+        HomeDestination -> MiuixIcons.Home
+        PermissionsDestination -> MiuixIcons.Lock
+        SettingsDestination -> MiuixIcons.Settings
+    }
+
 @Composable
-fun RenKeiNavigation(
-    modifier: Modifier = Modifier,
-) {
+fun RenKeiNavigation(modifier: Modifier = Modifier) {
     val backStack = rememberNavBackStack(HomeDestination)
     val currentRoute = backStack.lastOrNull()
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
-        topBar = {
-            TopAppBar(
-                title = { Text("RenKei") },
-            )
-        },
         bottomBar = {
-            NavigationBar {
+            NavigationBar(mode = NavigationBarDisplayMode.IconAndText) {
                 bottomDestinations.forEach { destination ->
                     NavigationBarItem(
                         selected = currentRoute == destination,
                         onClick = {
                             if (currentRoute != destination) {
-                                backStack.add(destination)
+                                backStack.clear()
+                                backStack.add(HomeDestination)
+                                if (destination != HomeDestination) {
+                                    backStack.add(destination)
+                                }
                             }
                         },
-                        icon = {
-                            Icon(
-                                painter = painterResource(destination.icon),
-                                contentDescription = destination.label,
-                            )
-                        },
-                        label = { Text(destination.label) },
+                        icon = destination.icon(),
+                        label = destination.label,
                     )
                 }
             }
         },
     ) { innerPadding ->
+        val bottomInset = innerPadding.calculateBottomPadding()
         NavDisplay(
             backStack = backStack,
-            modifier = Modifier.padding(innerPadding).fillMaxSize(),
+            modifier = Modifier.fillMaxSize(),
             onBack = { backStack.removeLastOrNull() },
             entryDecorators =
                 listOf(
@@ -105,14 +99,13 @@ fun RenKeiNavigation(
                 ),
             entryProvider =
                 entryProvider {
-                    entry<HomeDestination> { HomeRoute() }
-                    entry<PermissionsDestination> { PermissionRoute() }
-                    entry<SettingsDestination> { SettingsRoute() }
+                    entry<HomeDestination> { HomeRoute(bottomBarPadding = bottomInset) }
+                    entry<PermissionsDestination> { PermissionRoute(bottomBarPadding = bottomInset) }
+                    entry<SettingsDestination> { SettingsRoute(bottomBarPadding = bottomInset) }
                 },
-            predictivePopTransitionSpec = {
-                slideInHorizontally(initialOffsetX = { 0 }) togetherWith
-                    slideOutHorizontally(targetOffsetX = { 0 })
-            },
+            transitionSpec = { fadeIn() togetherWith fadeOut() },
+            popTransitionSpec = { fadeIn() togetherWith fadeOut() },
+            predictivePopTransitionSpec = { fadeIn() togetherWith fadeOut() },
         )
     }
 }

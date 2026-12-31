@@ -5,6 +5,8 @@ package io.sakurasou.renkei.ui.screen
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -14,7 +16,10 @@ import io.sakurasou.renkei.consumer.DaemonService
 import io.sakurasou.renkei.ui.viewmodel.HomeViewModel
 
 @Composable
-fun HomeRoute(viewModel: HomeViewModel = hiltViewModel()) {
+fun HomeRoute(
+    bottomBarPadding: Dp = 0.dp,
+    viewModel: HomeViewModel = hiltViewModel(),
+) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val serviceState by DaemonService.state.collectAsStateWithLifecycle()
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -33,12 +38,17 @@ fun HomeRoute(viewModel: HomeViewModel = hiltViewModel()) {
     HomeScreen(
         uiState = uiState,
         serviceState = serviceState,
+        bottomBarPadding = bottomBarPadding,
         onAction = { action ->
             when (action) {
                 is HomeAction.SetServiceEnabled -> viewModel.setServiceEnabled(action.enabled)
                 is HomeAction.SetRootKeepAliveEnabled -> viewModel.setRootKeepAliveEnabled(action.enabled)
                 HomeAction.ReapplyRootKeepAlive -> viewModel.reapplyRootKeepAlive()
                 HomeAction.RefreshKeepAliveDiagnostics -> viewModel.refreshKeepAliveDiagnostics()
+                is HomeAction.SetVoiceForwardingEnabled -> viewModel.setVoiceForwardingEnabled(action.enabled)
+                is HomeAction.SelectCallAudioMode -> viewModel.setCallAudioMode(action.mode)
+                HomeAction.StartTestCallSession -> viewModel.startTestCallSession()
+                HomeAction.StopCallBridge -> viewModel.stopCallBridge()
                 HomeAction.SendSimulatedNotification -> viewModel.sendSimulatedNotification()
             }
         },

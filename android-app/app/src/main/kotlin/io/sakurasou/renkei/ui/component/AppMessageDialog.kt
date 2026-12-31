@@ -2,25 +2,35 @@
 
 package io.sakurasou.renkei.ui.component
 
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import top.yukonga.miuix.kmp.basic.ButtonDefaults
+import top.yukonga.miuix.kmp.basic.TextButton
+import top.yukonga.miuix.kmp.overlay.OverlayDialog
+import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 @Composable
 fun AppMessageDialog(
     message: String,
     isError: Boolean,
     onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+    show: Boolean = true,
 ) {
-    AlertDialog(
+    OverlayDialog(
+        show = show,
+        modifier = modifier,
+        title = if (isError) "操作失败" else "提示",
+        titleColor = if (isError) MiuixTheme.colorScheme.error else MiuixTheme.colorScheme.onBackground,
+        summary = message,
         onDismissRequest = onDismiss,
-        title = { Text(if (isError) "操作失败" else "提示") },
-        text = { Text(message) },
-        confirmButton = {
-            TextButton(onClick = onDismiss) {
-                Text("确定")
-            }
-        },
-    )
+    ) {
+        TextButton(
+            text = "确定",
+            onClick = onDismiss,
+            modifier = Modifier.fillMaxWidth(),
+            colors = ButtonDefaults.textButtonColorsPrimary(),
+        )
+    }
 }

@@ -2,121 +2,171 @@
 
 package io.sakurasou.renkei.ui.screen
 
-import android.annotation.SuppressLint
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Text
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import io.sakurasou.renkei.call.bridge.CallAudioCapabilities
 import io.sakurasou.renkei.permission.AppPermission
 import io.sakurasou.renkei.permission.PermissionStatus
 import io.sakurasou.renkei.root.RootAccessInfo
 import io.sakurasou.renkei.root.RootAccessState
 import io.sakurasou.renkei.root.RootProvider
-import io.sakurasou.renkei.ui.component.PermissionCard
+import io.sakurasou.renkei.ui.component.PermissionRow
 import io.sakurasou.renkei.ui.theme.RenKeiTheme
+import top.yukonga.miuix.kmp.basic.BasicComponent
+import top.yukonga.miuix.kmp.basic.ButtonDefaults
+import top.yukonga.miuix.kmp.basic.Card
+import top.yukonga.miuix.kmp.basic.HorizontalDivider
+import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
+import top.yukonga.miuix.kmp.basic.Scaffold
+import top.yukonga.miuix.kmp.basic.SmallTitle
+import top.yukonga.miuix.kmp.basic.Text
+import top.yukonga.miuix.kmp.basic.TextButton
+import top.yukonga.miuix.kmp.basic.TopAppBar
+import top.yukonga.miuix.kmp.theme.MiuixTheme
+import top.yukonga.miuix.kmp.utils.overScrollVertical
+import top.yukonga.miuix.kmp.utils.scrollEndHaptic
 
-@SuppressLint("UnusedMaterial3ScaffoldPaddingParameter")
 @Composable
 fun PermissionStatusScreen(
     uiState: PermissionUiState,
     onAction: (PermissionAction) -> Unit,
     modifier: Modifier = Modifier,
+    bottomBarPadding: Dp = 0.dp,
 ) {
+    val scrollBehavior = MiuixScrollBehavior()
     val hasMissingPermission = uiState.permissions.any { !it.granted }
 
-    Scaffold(modifier = modifier.fillMaxSize()) {
-        Column(
+    Scaffold(
+        modifier = modifier.fillMaxSize(),
+        topBar = {
+            TopAppBar(
+                title = "权限管理",
+                scrollBehavior = scrollBehavior,
+            )
+        },
+    ) { innerPadding ->
+        LazyColumn(
             modifier =
                 Modifier
-                    .verticalScroll(rememberScrollState())
-                    .padding(24.dp)
-                    .fillMaxSize(),
+                    .fillMaxSize()
+                    .scrollEndHaptic()
+                    .overScrollVertical()
+                    .nestedScroll(scrollBehavior.nestedScrollConnection),
+            contentPadding =
+                PaddingValues(
+                    top = innerPadding.calculateTopPadding() + 4.dp,
+                    bottom = bottomBarPadding + 24.dp,
+                ),
         ) {
-            Text(
-                "这里集中准备短信转发、来电通知与 KernelSU Root 保活所需的权限。所有申请都由你主动触发。",
-                style = MaterialTheme.typography.bodyLarge,
-            )
-            Spacer(Modifier.height(8.dp))
-            PermissionRequirements(
-                uiState = uiState,
-                onAction = onAction,
-            )
-
-            if (hasMissingPermission) {
-                Spacer(Modifier.height(12.dp))
-                Button(
-                    onClick = { onAction(PermissionAction.RequestAllPermissions) },
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text("申请所有缺少的运行时权限")
-                }
-                OutlinedButton(
-                    onClick = { onAction(PermissionAction.OpenAppSettings) },
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text("打开应用权限设置")
-                }
+            item {
+                Text(
+                    text = "这里集中管理短信转发、实时语音转发与 KernelSU Root 保活所需的权限，点击未授权条目即可申请。",
+                    style = MiuixTheme.textStyles.body2,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 6.dp),
+                )
+            }
+            item {
+                SmallTitle("运行时权限")
+                RuntimePermissionsCard(
+                    permissions = uiState.permissions,
+                    hasMissingPermission = hasMissingPermission,
+                    onAction = onAction,
+                )
+            }
+            item {
+                SmallTitle("系统角色、Root 与音频直注")
+                SystemAndRootCard(uiState = uiState, onAction = onAction)
             }
         }
     }
 }
 
 @Composable
-private fun PermissionRequirements(
-    uiState: PermissionUiState,
+private fun RuntimePermissionsCard(
+    permissions: List<PermissionStatus>,
+    hasMissingPermission: Boolean,
     onAction: (PermissionAction) -> Unit,
-    modifier: Modifier = Modifier,
 ) {
-    Column(
-        modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        uiState.permissions.forEach { status ->
-            PermissionCard(
-                label = "${status.permission.stage} · ${status.permission.title}",
-                description = status.permission.description,
+    Card(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+        permissions.forEachIndexed { index, status ->
+            if (index > 0) {
+                HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+            }
+            PermissionRow(
+                title = "${status.permission.stage} · ${status.permission.title}",
+                summary = status.permission.description,
                 granted = status.granted,
-                actionLabel = "申请此权限",
                 onAction = { onAction(PermissionAction.RequestPermission(status.permission)) },
             )
         }
+        if (hasMissingPermission) {
+            HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                TextButton(
+                    text = "一键申请缺少权限",
+                    onClick = { onAction(PermissionAction.RequestAllPermissions) },
+                    modifier = Modifier.weight(1f),
+                    colors = ButtonDefaults.textButtonColorsPrimary(),
+                )
+                TextButton(
+                    text = "系统设置",
+                    onClick = { onAction(PermissionAction.OpenAppSettings) },
+                )
+            }
+        }
+    }
+}
 
-        PermissionCard(
-            label = "来电通知 · 来电识别角色",
-            description = "允许系统在电话响铃前唤醒 RenKei。它不是普通权限，需要在单独的系统页面中确认。",
+@Composable
+private fun SystemAndRootCard(
+    uiState: PermissionUiState,
+    onAction: (PermissionAction) -> Unit,
+) {
+    val caps = uiState.callAudioCapabilities
+    Card(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+        PermissionRow(
+            title = "来电通知 · 来电识别角色",
+            summary = "允许系统在电话响铃前唤醒 RenKei。它不是普通权限，需要在系统页面确认。",
             granted = uiState.callScreeningRoleGranted,
-            statusWhenMissing = if (uiState.callScreeningRoleAvailable) "未启用" else "设备不支持",
-            actionLabel = "设置为来电识别应用",
+            statusWhenMissing = if (uiState.callScreeningRoleAvailable) "未启用" else "不支持",
             actionEnabled = uiState.callScreeningRoleAvailable,
             onAction = { onAction(PermissionAction.RequestCallScreeningRole) },
         )
-
-        KsuRootPermissionCard(
+        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+        KsuRootRow(
             rootAccess = uiState.rootAccess,
             isChecking = uiState.isCheckingRoot,
             onAction = onAction,
         )
-
-        PermissionCard(
-            label = "后端连接 · 网络访问",
-            description = "INTERNET 与网络状态权限属于安装时权限，无需系统弹窗。",
+        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+        PermissionRow(
+            title = "语音转发 · 特权音频直注 (KSU 模块)",
+            summary = caps.privilegedSummary(),
+            granted = caps.hasCaptureAudioOutput && caps.hasTelephonyTxDevice,
+            statusWhenGranted = "直注就绪",
+            statusWhenMissing = "免提兜底",
+        )
+        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+        PermissionRow(
+            title = "后端连接 · 网络访问",
+            summary = "INTERNET 与网络状态权限属于安装时权限，无需系统弹窗。",
             granted = true,
             statusWhenGranted = "已具备",
         )
@@ -124,68 +174,70 @@ private fun PermissionRequirements(
 }
 
 @Composable
-private fun KsuRootPermissionCard(
+private fun KsuRootRow(
     rootAccess: RootAccessInfo,
     isChecking: Boolean,
     onAction: (PermissionAction) -> Unit,
-    modifier: Modifier = Modifier,
 ) {
-    Card(modifier = modifier.fillMaxWidth()) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text("后台保活 · KernelSU Root", style = MaterialTheme.typography.titleMedium)
-                Text(
-                    text = rootAccess.statusLabel(isChecking),
-                    color = rootAccess.statusColor(isChecking),
-                )
-            }
-            Spacer(Modifier.height(6.dp))
-            Text(
-                text = rootAccess.descriptionText(isChecking),
-                style = MaterialTheme.typography.bodyMedium,
-            )
-            if (!rootAccess.isGranted) {
-                Spacer(Modifier.height(12.dp))
-                KsuRootCardActions(
-                    hasKsuManager = rootAccess.installedKsuManagerPackage != null,
-                    isChecking = isChecking,
-                    onAction = onAction,
-                )
-            }
+    val badgeColor =
+        when {
+            isChecking || rootAccess.state == RootAccessState.CHECKING ->
+                MiuixTheme.colorScheme.onSurfaceVariantSummary
+            rootAccess.isGranted -> MiuixTheme.colorScheme.primary
+            else -> MiuixTheme.colorScheme.error
         }
-    }
+
+    BasicComponent(
+        title = "后台保活 · KernelSU Root",
+        summary = rootAccess.descriptionText(isChecking),
+        endActions = {
+            Text(
+                text = rootAccess.badgeText(isChecking),
+                style = MiuixTheme.textStyles.body2,
+                fontWeight = FontWeight.Medium,
+                color = badgeColor,
+            )
+        },
+        bottomAction =
+            if (!rootAccess.isGranted) {
+                {
+                    KsuRootActions(
+                        installedKsuManagerPackage = rootAccess.installedKsuManagerPackage,
+                        isChecking = isChecking,
+                        onAction = onAction,
+                    )
+                }
+            } else {
+                null
+            },
+    )
 }
 
 @Composable
-private fun KsuRootCardActions(
-    hasKsuManager: Boolean,
+private fun KsuRootActions(
+    installedKsuManagerPackage: String?,
     isChecking: Boolean,
     onAction: (PermissionAction) -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (hasKsuManager) {
-            Button(
+        if (installedKsuManagerPackage != null) {
+            TextButton(
+                text = "打开 KernelSU 授权",
                 onClick = { onAction(PermissionAction.OpenKsuManager) },
                 modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text("打开 KernelSU 授权")
-            }
+                colors = ButtonDefaults.textButtonColorsPrimary(),
+            )
         }
-        OutlinedButton(
+        TextButton(
+            text = if (isChecking) "正在检测 Root…" else "重新检测 Root 权限",
             onClick = { onAction(PermissionAction.CheckRootAccess) },
             enabled = !isChecking,
             modifier = Modifier.fillMaxWidth(),
-        ) {
-            Text(if (isChecking) "正在检测 Root…" else "重新检测 Root 权限")
-        }
+        )
     }
 }
 
-private fun RootAccessInfo.statusLabel(isChecking: Boolean): String =
+private fun RootAccessInfo.badgeText(isChecking: Boolean): String =
     when {
         isChecking || state == RootAccessState.CHECKING -> "检测中…"
         isGranted && provider == RootProvider.KERNEL_SU -> "已授权 (KSU)"
@@ -194,33 +246,37 @@ private fun RootAccessInfo.statusLabel(isChecking: Boolean): String =
         else -> "未授权"
     }
 
-@Composable
-private fun RootAccessInfo.statusColor(isChecking: Boolean) =
-    when {
-        isChecking || state == RootAccessState.CHECKING -> MaterialTheme.colorScheme.secondary
-        isGranted -> MaterialTheme.colorScheme.primary
-        else -> MaterialTheme.colorScheme.error
-    }
-
 private fun RootAccessInfo.descriptionText(isChecking: Boolean): String =
     when {
         isChecking || state == RootAccessState.CHECKING ->
             "正在通过 su 检测 KernelSU 超级用户授权状态…"
         isGranted && provider == RootProvider.KERNEL_SU -> {
             val ver = version.takeIf(String::isNotBlank)?.let { "（$it）" }.orEmpty()
-            "已通过 KernelSU$ver 获取 Root 权限，可在主页「转发守护」卡片中开启 KSU Root 保活。"
+            "已通过 KernelSU$ver 获取 Root 权限，可在主页开启 KSU Root 保活。"
         }
         isGranted -> {
             val ver = version.takeIf(String::isNotBlank)?.let { "（$it）" }.orEmpty()
-            "已获取 Root 权限$ver。未检测到 ksud，但仍支持通过 su 与 /data/adb/service.d 启用后台保活。"
+            "已获取 Root 权限$ver。未检测到 ksud，但仍支持通过 su 与 /data/adb/service.d 保活。"
         }
         state == RootAccessState.TIMEOUT ->
-            "执行 su 超时。请打开 KernelSU 管理器确认授权状态后，返回点击重新检测。"
+            "执行 su 超时，请打开 KernelSU 管理器确认授权后返回重试。"
         installedKsuManagerPackage != null ->
-            "KernelSU 默认对未授权应用隐藏 su 且不会弹窗。请先点击「打开 KernelSU 授权」，在「超级用户」中开启 RenKei 后返回。"
+            "KernelSU 默认对未授权应用隐藏 su 且不弹窗，请先打开 KernelSU 为 RenKei 授权。"
         else ->
-            "未获取到 Root 权限。若设备已刷入 KernelSU，请在 KernelSU 管理器的「超级用户」中为 RenKei 开启权限后再重新检测。"
+            "未获取到 Root 权限，请在 KernelSU「超级用户」中为 RenKei 开启权限后重新检测。"
     }
+
+private fun CallAudioCapabilities.privilegedSummary(): String {
+    val rx = if (hasCaptureAudioOutput) "CAPTURE_AUDIO_OUTPUT 已具备" else "未具备 CAPTURE_AUDIO_OUTPUT"
+    val tx = if (hasTelephonyTxDevice) "HAL 支持 Telephony Tx" else "未检测到 Telephony Tx"
+    val tail =
+        if (hasCaptureAudioOutput && hasTelephonyTxDevice) {
+            "已解锁无外放纯软件双向直注。"
+        } else {
+            "未刷入 ksu-module 时自动使用免提声学回环。"
+        }
+    return "$rx · $tx\n$tail"
+}
 
 @Preview(showBackground = true)
 @Composable
