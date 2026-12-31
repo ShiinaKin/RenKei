@@ -10,4 +10,4 @@
 local.properties
 .kotlin
 renkei-keystore.p12
-/app
+/app/release
