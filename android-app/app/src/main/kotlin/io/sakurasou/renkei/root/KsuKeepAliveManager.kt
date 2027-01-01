@@ -105,7 +105,7 @@ constructor(
 
     suspend fun checkRootAccess(): RootAccessInfo =
         operationMutex.withLock {
-            runBusy {
+            _isBusy.whileBusy {
                 val installedManager = environment.findInstalledKsuManagerPackage()
                 val probe = rootShell.execute(KsuKeepAliveScripts.buildProbeRootScript())
                 val rootInfo = KsuKeepAliveScripts.parseRootAccessInfo(probe, installedManager)
@@ -116,14 +116,14 @@ constructor(
 
     suspend fun refreshDiagnostics(): KeepAliveDiagnostics =
         operationMutex.withLock {
-            runBusy {
+            _isBusy.whileBusy {
                 inspectDiagnosticsInternal()
             }
         }
 
     suspend fun enable(): KeepAliveOperationResult =
         operationMutex.withLock {
-            runBusy {
+            _isBusy.whileBusy {
                 enableInternal(reapplying = false)
             }
         }
@@ -133,7 +133,7 @@ constructor(
             if (!preferenceStore.rootKeepAliveEnabled.first()) {
                 return KeepAliveOperationResult(false, "保活已关闭，已取消操作", diagnostics.value)
             }
-            runBusy {
+            _isBusy.whileBusy {
                 enableInternal(reapplying = true)
             }
         }
@@ -148,11 +148,11 @@ constructor(
         }
 
     private suspend fun disableLocked(): KeepAliveOperationResult =
-        runBusy {
+        _isBusy.whileBusy {
             preferenceStore.setRootKeepAliveEnabled(false)
             val result = rootShell.execute(KsuKeepAliveScripts.buildDisableKeepAliveScript())
             val latest = inspectDiagnosticsInternal()
-            if (result.isSuccess && latest.rootAccess.isGranted && !latest.scriptInstalled && !latest.watchdogRunning) {
+            if (result.isSuccess && latest.isCleanlyDisabled()) {
                 KeepAliveOperationResult(
                     success = true,
                     message = "已关闭 KSU Root 保活并移除守护脚本",
@@ -170,7 +170,7 @@ constructor(
     suspend fun ensureActiveIfEnabled() {
         operationMutex.withLock {
             if (!preferenceStore.rootKeepAliveEnabled.first()) return
-            runBusy {
+            _isBusy.whileBusy {
                 val current = inspectDiagnosticsInternal()
                 if (current.needsReapply()) {
                     enableInternal(reapplying = true)
@@ -224,16 +224,17 @@ constructor(
                 delay(WATCHDOG_SETTLE_DELAY_MILLIS)
                 latest = inspectDiagnosticsInternal()
             }
-            if (!latest.daemonServiceRunning || !latest.watchdogRunning || !latest.scriptInstalled || !latest.rootAccess.isGranted) {
-                return KeepAliveOperationResult(false, "已保存设置，但未确认守护正常运行，请检查诊断状态。", latest)
+            if (!latest.isHealthyActive()) {
+                KeepAliveOperationResult(false, "已保存设置，但未确认守护正常运行，请检查诊断状态。", latest)
+            } else {
+                val actionText =
+                    if (reapplying) {
+                        "已重新应用 KSU Root 保活策略并刷新守护进程"
+                    } else {
+                        "已开启 KSU Root 保活并安装开机守护脚本"
+                    }
+                KeepAliveOperationResult(success = true, message = actionText, diagnostics = latest)
             }
-            val actionText =
-                if (reapplying) {
-                    "已重新应用 KSU Root 保活策略并刷新守护进程"
-                } else {
-                    "已开启 KSU Root 保活并安装开机守护脚本"
-                }
-            KeepAliveOperationResult(success = true, message = actionText, diagnostics = latest)
         }
     }
 
@@ -251,20 +252,26 @@ constructor(
         return parsed
     }
 
-    private suspend inline fun <T> runBusy(block: () -> T): T {
-        _isBusy.value = true
-        return try {
-            block()
-        } finally {
-            _isBusy.value = false
-        }
-    }
-
     private companion object {
         const val TAG = "KsuKeepAliveManager"
         const val WATCHDOG_SETTLE_DELAY_MILLIS = 300L
     }
 }
+
+private suspend inline fun <T> MutableStateFlow<Boolean>.whileBusy(block: () -> T): T {
+    value = true
+    return try {
+        block()
+    } finally {
+        value = false
+    }
+}
+
+private fun KeepAliveDiagnostics.isCleanlyDisabled(): Boolean =
+    rootAccess.isGranted && !scriptInstalled && !watchdogRunning
+
+private fun KeepAliveDiagnostics.isHealthyActive(): Boolean =
+    rootAccess.isGranted && scriptInstalled && watchdogRunning && daemonServiceRunning
 
 private fun KeepAliveDiagnostics.needsReapply(): Boolean =
     rootAccess.isGranted &&

@@ -189,9 +189,8 @@ class OpusFrameDecoder {
 }
 
 private inline fun MediaCodec.initializeOrRelease(initialize: MediaCodec.() -> Unit): MediaCodec =
-    try {
+    runCatching {
         apply(initialize)
-    } catch (error: Throwable) {
+    }.onFailure { error ->
         runCatching { release() }.onFailure { error.addSuppressed(it) }
-        throw error
-    }
+    }.getOrThrow()

@@ -13,12 +13,12 @@ internal class CallStateMonitor(
 ) {
     private var callback: TelephonyCallback? = null
 
-    fun start(onStateChanged: (Int) -> Unit) {
+    fun start(onStateChanged: (Int) -> Unit): Boolean {
         stop()
         val granted =
             ContextCompat.checkSelfPermission(context, Manifest.permission.READ_PHONE_STATE) ==
                 PackageManager.PERMISSION_GRANTED
-        if (!granted) return
+        if (!granted) return false
         val telephony = context.getSystemService(TelephonyManager::class.java)
         val listener =
             object : TelephonyCallback(), TelephonyCallback.CallStateListener {
@@ -26,9 +26,17 @@ internal class CallStateMonitor(
                     onStateChanged(state)
                 }
             }
-        callback = listener
-        runCatching { telephony.registerTelephonyCallback(context.mainExecutor, listener) }
-            .onFailure { Log.w(TAG, "Unable to register TelephonyCallback", it) }
+        val registered =
+            runCatching {
+                telephony.registerTelephonyCallback(context.mainExecutor, listener)
+                true
+            }.onFailure {
+                Log.w(TAG, "Unable to register TelephonyCallback", it)
+            }.getOrDefault(false)
+        if (registered) {
+            callback = listener
+        }
+        return registered
     }
 
     fun stop() {

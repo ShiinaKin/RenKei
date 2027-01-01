@@ -16,7 +16,14 @@ import kotlinx.coroutines.flow.Flow
  */
 @Dao
 interface SMSEventDAO {
-    @Query("SELECT * FROM sms_event WHERE status IN ('WAITING', 'FAILED', 'SENDING') AND next_retry_at <= :now ORDER BY created_time, id LIMIT 20")
+    @Query(
+        """
+        SELECT * FROM sms_event
+        WHERE status IN ('WAITING', 'FAILED', 'SENDING') AND next_retry_at <= :now
+        ORDER BY created_time, id
+        LIMIT 20
+        """,
+    )
     suspend fun findPending(now: Long = getUTCTimestamp()): List<SMSEvent>
 
     @Query("SELECT * FROM sms_event ORDER BY created_time DESC, id DESC LIMIT 1")

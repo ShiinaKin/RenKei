@@ -26,4 +26,9 @@ class DeliveryFailureTest {
     fun cancellationIsNotDeliveryFailure() {
         deliveryFailure(0, CancellationException(), 1)
     }
+
+    @Test(expected = RegistrationRequired::class)
+    fun registrationRequiredIsNotDeliveryFailure() {
+        deliveryFailure(0, RegistrationRequired(), 1)
+    }
 }

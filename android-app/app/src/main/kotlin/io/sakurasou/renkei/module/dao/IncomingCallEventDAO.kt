@@ -15,7 +15,14 @@ import kotlinx.coroutines.flow.Flow
  */
 @Dao
 interface IncomingCallEventDAO {
-    @Query("SELECT * FROM incoming_call_event WHERE status IN ('WAITING', 'FAILED', 'SENDING') AND next_retry_at <= :now ORDER BY created_time, id LIMIT 20")
+    @Query(
+        """
+        SELECT * FROM incoming_call_event
+        WHERE status IN ('WAITING', 'FAILED', 'SENDING') AND next_retry_at <= :now
+        ORDER BY created_time, id
+        LIMIT 20
+        """,
+    )
     suspend fun findPending(now: Long = getUTCTimestamp()): List<IncomingCallEvent>
 
     @Query("SELECT * FROM incoming_call_event ORDER BY created_time DESC, id DESC LIMIT 1")
@@ -50,8 +57,18 @@ interface IncomingCallEventDAO {
         now: Long = getUTCTimestamp(),
     )
 
-    @Query("UPDATE incoming_call_event SET status = :status, next_retry_at = 0, updated_time = :now WHERE id = :id AND status = 'BRIDGING'")
-    suspend fun finishBridge(id: Long, status: BaseEvent.Status, now: Long = getUTCTimestamp()): Int
+    @Query(
+        """
+        UPDATE incoming_call_event
+        SET status = :status, next_retry_at = 0, updated_time = :now
+        WHERE id = :id AND status = 'BRIDGING'
+        """,
+    )
+    suspend fun finishBridge(
+        id: Long,
+        status: BaseEvent.Status,
+        now: Long = getUTCTimestamp(),
+    ): Int
 
     @Query("UPDATE incoming_call_event SET status = 'WAITING' WHERE status = 'BRIDGING' AND next_retry_at <= :now")
     suspend fun recoverExpiredBridges(now: Long = getUTCTimestamp())

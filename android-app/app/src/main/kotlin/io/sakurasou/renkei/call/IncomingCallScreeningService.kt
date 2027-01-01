@@ -78,11 +78,19 @@ class IncomingCallScreeningService : CallScreeningService() {
                     IncomingCallEvent(
                         number = receipt.callerNumber,
                         status = if (bridgeEnabled) BaseEvent.Status.BRIDGING else BaseEvent.Status.WAITING,
-                        nextRetryAt = if (bridgeEnabled) System.currentTimeMillis() + 60_000L else 0L,
+                        nextRetryAt =
+                            if (bridgeEnabled) {
+                                System.currentTimeMillis() + BRIDGE_RECOVERY_TIMEOUT_MILLIS
+                            } else {
+                                0L
+                            },
                         createdTime = receipt.receivedAtEpochMillis,
                     ),
                 )
-                if (!bridgeEnabled || !CallBridgeService.startForIncomingCall(applicationContext, receipt.callerNumber, id)) {
+                val bridgeStarted =
+                    bridgeEnabled &&
+                        CallBridgeService.startForIncomingCall(applicationContext, receipt.callerNumber, id)
+                if (!bridgeStarted) {
                     if (bridgeEnabled) incomingCallEventDAO.finishBridge(id, BaseEvent.Status.WAITING)
                     eventDatabaseListener.notifyNewEvent()
                 }
@@ -143,5 +151,6 @@ class IncomingCallScreeningService : CallScreeningService() {
     private companion object {
         const val TAG = "IncomingCallService"
         const val DEBUG_CHANNEL_ID = "incoming_call_debug"
+        const val BRIDGE_RECOVERY_TIMEOUT_MILLIS = 60_000L
     }
 }

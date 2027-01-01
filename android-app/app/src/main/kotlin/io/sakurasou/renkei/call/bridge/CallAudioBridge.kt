@@ -60,12 +60,11 @@ constructor(
         onRxPacket: (ByteArray) -> Unit,
     ): StartedAudioBridge {
         stop()
-        return try {
+        return runCatching {
             initialize(preferredMode, isCellularCall, preferredCodec, onRxPacket)
-        } catch (error: Throwable) {
+        }.onFailure {
             stop()
-            throw error
-        }
+        }.getOrThrow()
     }
 
     private fun initialize(

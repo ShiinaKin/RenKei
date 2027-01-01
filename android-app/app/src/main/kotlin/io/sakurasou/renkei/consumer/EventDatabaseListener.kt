@@ -54,45 +54,67 @@ constructor(
         if (!eventConsumer.isRegistered()) return
         poll("call") {
             incomingCallEventDAO.recoverExpiredBridges()
-            incomingCallEventDAO.findPending().forEach { event ->
+            for (event in incomingCallEventDAO.findPending()) {
                 incomingCallEventDAO.updateStatus(event.id, BaseEvent.Status.SENDING)
-                val failure = attempt(event) { eventConsumer.onIncomingCallEvent(event) }
-                if (failure == null) {
-                    incomingCallEventDAO.updateStatus(event.id, BaseEvent.Status.SENT)
-                } else {
-                    incomingCallEventDAO.recordFailure(event.id, failure.status, failure.nextRetryAt, failure.error)
+                when (val outcome = attempt(event) { eventConsumer.onIncomingCallEvent(event) }) {
+                    AttemptOutcome.Succeeded ->
+                        incomingCallEventDAO.updateStatus(event.id, BaseEvent.Status.SENT)
+                    AttemptOutcome.Unregistered -> {
+                        incomingCallEventDAO.updateStatus(event.id, BaseEvent.Status.WAITING)
+                        return@poll
+                    }
+                    is AttemptOutcome.Failed ->
+                        incomingCallEventDAO.recordFailure(
+                            event.id,
+                            outcome.failure.status,
+                            outcome.failure.nextRetryAt,
+                            outcome.failure.error,
+                        )
                 }
             }
         }
         poll("sms") {
-            smsEventDAO.findPending().forEach { event ->
+            for (event in smsEventDAO.findPending()) {
                 smsEventDAO.updateSMSEventStatus(event.id, BaseEvent.Status.SENDING)
-                val failure = attempt(event) { eventConsumer.onSMSEvent(event) }
-                if (failure == null) {
-                    smsEventDAO.updateSMSEventStatus(event.id, BaseEvent.Status.SENT)
-                } else {
-                    smsEventDAO.recordFailure(event.id, failure.status, failure.nextRetryAt, failure.error)
+                when (val outcome = attempt(event) { eventConsumer.onSMSEvent(event) }) {
+                    AttemptOutcome.Succeeded ->
+                        smsEventDAO.updateSMSEventStatus(event.id, BaseEvent.Status.SENT)
+                    AttemptOutcome.Unregistered -> {
+                        smsEventDAO.updateSMSEventStatus(event.id, BaseEvent.Status.WAITING)
+                        return@poll
+                    }
+                    is AttemptOutcome.Failed ->
+                        smsEventDAO.recordFailure(
+                            event.id,
+                            outcome.failure.status,
+                            outcome.failure.nextRetryAt,
+                            outcome.failure.error,
+                        )
                 }
             }
         }
     }
 
-    private suspend fun poll(kind: String, block: suspend () -> Unit) {
-        try {
+    private suspend fun poll(
+        kind: String,
+        block: suspend () -> Unit,
+    ) {
+        runCatching {
             block()
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (error: Exception) {
+        }.onFailure { error ->
+            if (error is CancellationException || error is Error) throw error
             Log.e(TAG, "Failed to poll $kind events", error)
         }
     }
 
-    private suspend fun attempt(event: BaseEvent, send: suspend () -> Unit): DeliveryFailure? =
-        try {
-            send()
-            null
-        } catch (error: Exception) {
-            deliveryFailure(event.retryCount, error, System.currentTimeMillis())
+    private suspend fun attempt(
+        event: BaseEvent,
+        send: suspend () -> Unit,
+    ): AttemptOutcome =
+        when (val error = runCatching { send() }.exceptionOrNull()) {
+            null -> AttemptOutcome.Succeeded
+            is RegistrationRequired -> AttemptOutcome.Unregistered
+            else -> AttemptOutcome.Failed(deliveryFailure(event.retryCount, error, System.currentTimeMillis()))
         }
 
     private companion object {
@@ -101,17 +123,45 @@ constructor(
     }
 }
 
-internal data class DeliveryFailure(val status: BaseEvent.Status, val nextRetryAt: Long, val error: String)
+private sealed interface AttemptOutcome {
+    data object Succeeded : AttemptOutcome
 
-internal fun deliveryFailure(attempts: Int, error: Exception, now: Long): DeliveryFailure {
-    if (error is CancellationException) throw error
+    data object Unregistered : AttemptOutcome
+
+    data class Failed(
+        val failure: DeliveryFailure,
+    ) : AttemptOutcome
+}
+
+internal data class DeliveryFailure(
+    val status: BaseEvent.Status,
+    val nextRetryAt: Long,
+    val error: String,
+)
+
+internal fun deliveryFailure(
+    attempts: Int,
+    error: Throwable,
+    now: Long,
+): DeliveryFailure {
+    if (error is CancellationException || error is RegistrationRequired || error is Error) throw error
     val code = (error as? ServerRequestException)?.statusCode
-    val permanent = attempts >= 11 ||
-        (code != null && code in 400..499 && code !in setOf(401, 403, 408, 425, 429))
-    val delay = (30_000L shl attempts.coerceIn(0, 7)).coerceAtMost(3_600_000L)
+    val permanent =
+        attempts >= MAX_RETRY_ATTEMPTS ||
+            (code != null && code in HTTP_CLIENT_ERROR_RANGE && code !in RETRYABLE_CLIENT_STATUSES)
+    val delay =
+        (BASE_RETRY_DELAY_MILLIS shl attempts.coerceIn(0, MAX_BACKOFF_SHIFT))
+            .coerceAtMost(MAX_RETRY_DELAY_MILLIS)
     return DeliveryFailure(
         if (permanent) BaseEvent.Status.PERMANENT_FAILURE else BaseEvent.Status.FAILED,
         if (permanent) 0 else now + delay,
         code?.let { "HTTP $it" } ?: error.javaClass.simpleName,
     )
 }
+
+private const val MAX_RETRY_ATTEMPTS = 11
+private const val BASE_RETRY_DELAY_MILLIS = 30_000L
+private const val MAX_RETRY_DELAY_MILLIS = 3_600_000L
+private const val MAX_BACKOFF_SHIFT = 7
+private val HTTP_CLIENT_ERROR_RANGE = 400..499
+private val RETRYABLE_CLIENT_STATUSES = setOf(401, 403, 408, 425, 429)
