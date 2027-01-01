@@ -34,6 +34,9 @@ class PcmAudioUtilsTest {
             assertTrue("DTMF for $digit should contain non-zero samples", pcm.any { it.toInt() != 0 })
         }
         assertEquals(0, PcmAudioUtils.generateDtmfPcm16k('X').size)
+        val silence = PcmAudioUtils.generateSilencePcm16k(60)
+        assertEquals(16_000 * 60 / 1_000 * 2, silence.size)
+        assertTrue(silence.all { it == 0.toByte() })
     }
 
     @Test

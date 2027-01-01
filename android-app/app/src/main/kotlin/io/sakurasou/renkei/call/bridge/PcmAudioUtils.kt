@@ -115,6 +115,12 @@ object PcmAudioUtils {
         return output
     }
 
+    fun generateSilencePcm16k(durationMillis: Int): ByteArray {
+        if (durationMillis <= 0) return ByteArray(0)
+        val totalSamples = WIRE_SAMPLE_RATE * durationMillis / 1_000
+        return ByteArray(totalSamples * BYTES_PER_SAMPLE)
+    }
+
     fun splitPcmFrames(
         pcm: ByteArray,
         frameBytes: Int = FRAME_BYTES_16K,

@@ -269,13 +269,14 @@ private fun RootAccessInfo.descriptionText(isChecking: Boolean): String =
 private fun CallAudioCapabilities.privilegedSummary(): String {
     val rx = if (hasCaptureAudioOutput) "CAPTURE_AUDIO_OUTPUT 已具备" else "未具备 CAPTURE_AUDIO_OUTPUT"
     val tx = if (hasTelephonyTxDevice) "HAL 支持 Telephony Tx" else "未检测到 Telephony Tx"
+    val dtmf = if (hasControlInCallExperience) "原生带外 DTMF 已具备" else "未具备原生带外 DTMF"
     val tail =
         if (hasCaptureAudioOutput && hasTelephonyTxDevice) {
             "已解锁无外放纯软件双向直注。"
         } else {
             "未刷入 ksu-module 时自动使用免提声学回环。"
         }
-    return "$rx · $tx\n$tail"
+    return "$rx · $tx · $dtmf\n$tail"
 }
 
 @Preview(showBackground = true)

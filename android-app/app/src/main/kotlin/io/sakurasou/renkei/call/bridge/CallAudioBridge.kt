@@ -17,6 +17,7 @@ import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import kotlin.concurrent.thread
 
@@ -39,6 +40,7 @@ constructor(
     private val txQueue = ArrayBlockingQueue<TxAudioItem>(TX_QUEUE_CAPACITY)
     private val rxSequence = AtomicInteger(0)
     private val txSequenceFilter = AudioSequenceFilter()
+    private val dtmfSuppressUntilNano = AtomicLong(0L)
 
     @Volatile
     private var activeMode: CallAudioMode = CallAudioMode.SPEAKERPHONE
@@ -99,6 +101,7 @@ constructor(
         activeMode = txSetup.actualMode
         rxSequence.set(0)
         txSequenceFilter.reset()
+        dtmfSuppressUntilNano.set(0L)
         running.set(true)
         txQueue.clear()
 
@@ -116,17 +119,24 @@ constructor(
     }
 
     fun enqueueTxPacket(rawPacket: ByteArray) {
-        if (running.get() && rawPacket.isNotEmpty()) {
-            val decoded = CallAudioPacket.decode(rawPacket)
-            if (decoded != null && txSequenceFilter.accept(decoded.sequence)) {
-                enqueueTxItem(TxAudioItem.Encoded(decoded))
-            }
+        if (!running.get() || rawPacket.isEmpty()) return
+        if (System.nanoTime() < dtmfSuppressUntilNano.get()) return
+        val decoded = CallAudioPacket.decode(rawPacket)
+        if (decoded != null && txSequenceFilter.accept(decoded.sequence)) {
+            enqueueTxItem(TxAudioItem.Encoded(decoded))
         }
     }
 
     fun injectDtmf(digit: Char) {
-        val pcm16k = PcmAudioUtils.generateDtmfPcm16k(digit)
-        PcmAudioUtils.splitPcmFrames(pcm16k).forEach { frame ->
+        if (!running.get()) return
+        val tonePcm = PcmAudioUtils.generateDtmfPcm16k(digit)
+        if (tonePcm.isEmpty()) return
+        val silenceTail = PcmAudioUtils.generateSilencePcm16k(DTMF_SILENCE_TAIL_MILLIS)
+        dtmfSuppressUntilNano.set(
+            System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(DTMF_MIC_SUPPRESS_MILLIS),
+        )
+        txQueue.clear()
+        PcmAudioUtils.splitPcmFrames(tonePcm + silenceTail).forEach { frame ->
             enqueueTxItem(TxAudioItem.RawPcm16k(frame))
         }
     }
@@ -243,8 +253,10 @@ constructor(
 
     private companion object {
         const val TAG = "CallAudioBridge"
-        const val TX_QUEUE_CAPACITY = 10
+        const val TX_QUEUE_CAPACITY = 16
         const val TX_POLL_TIMEOUT_MILLIS = 100L
+        const val DTMF_SILENCE_TAIL_MILLIS = 60
+        const val DTMF_MIC_SUPPRESS_MILLIS = 220L
     }
 }
 

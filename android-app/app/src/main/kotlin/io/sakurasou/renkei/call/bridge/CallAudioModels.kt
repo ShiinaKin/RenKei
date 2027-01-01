@@ -14,6 +14,7 @@ data class CallAudioCapabilities(
     val hasAnswerPhoneCalls: Boolean = false,
     val hasCaptureAudioOutput: Boolean = false,
     val hasModifyPhoneState: Boolean = false,
+    val hasControlInCallExperience: Boolean = false,
     val hasTelephonyTxDevice: Boolean = false,
     val hasVoiceCallInputDevice: Boolean = false,
 ) {

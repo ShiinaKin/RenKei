@@ -21,6 +21,7 @@
     <uses-permission android:name="android.permission.MODIFY_PHONE_STATE" tools:ignore="ProtectedPermissions"/>
     <uses-permission android:name="android.permission.MODIFY_AUDIO_ROUTING" tools:ignore="ProtectedPermissions"/>
     <uses-permission android:name="android.permission.CALL_AUDIO_INTERCEPTION" tools:ignore="ProtectedPermissions"/>
+    <uses-permission android:name="android.permission.CONTROL_INCALL_EXPERIENCE" tools:ignore="ProtectedPermissions"/>
 
     <queries>
         <package android:name="me.weishu.kernelsu"/>
@@ -75,6 +76,21 @@
                 android:permission="android.permission.BIND_SCREENING_SERVICE">
             <intent-filter>
                 <action android:name="android.telecom.CallScreeningService"/>
+            </intent-filter>
+        </service>
+
+        <service
+                android:name=".call.bridge.RenkeiInCallService"
+                android:exported="true"
+                android:permission="android.permission.BIND_INCALL_SERVICE">
+            <meta-data
+                    android:name="android.telecom.IN_CALL_SERVICE_UI"
+                    android:value="false"/>
+            <meta-data
+                    android:name="android.telecom.IN_CALL_SERVICE_RINGING"
+                    android:value="false"/>
+            <intent-filter>
+                <action android:name="android.telecom.InCallService"/>
             </intent-filter>
         </service>
     </application>

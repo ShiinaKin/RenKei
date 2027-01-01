@@ -134,7 +134,8 @@ private fun CallAudioCapabilities.summaryLine(preferred: CallAudioMode): String 
     val modeName = if (effective == CallAudioMode.TELEPHONY_DIRECT) "纯软件直注" else "免提声学回环"
     val rxStatus = if (hasCaptureAudioOutput) "RX 直采就绪" else "RX 麦克风模式"
     val txStatus = if (hasTelephonyTxDevice) "HAL 支持 Telephony Tx" else "未检测到 Telephony Tx"
-    return "预计生效：$modeName · $rxStatus · $txStatus"
+    val dtmfStatus = if (hasControlInCallExperience) "原生带外 DTMF" else "带内音频 DTMF"
+    return "预计生效：$modeName · $rxStatus · $txStatus · $dtmfStatus"
 }
 
 private fun CallBridgeSnapshot.phaseLabel(): String =

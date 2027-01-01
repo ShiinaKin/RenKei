@@ -23,6 +23,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -68,6 +69,7 @@ class CallBridgeService : Service() {
     private lateinit var callStateMonitor: CallStateMonitor
     private val audioStarted = AtomicBoolean(false)
     private val stopping = AtomicBoolean(false)
+    private val dtmfChannel = Channel<Char>(capacity = DTMF_QUEUE_CAPACITY)
 
     @Volatile
     private var transport: CallTransport? = null
@@ -94,6 +96,17 @@ class CallBridgeService : Service() {
         super.onCreate()
         serviceScope = CoroutineScope(SupervisorJob() + ioDispatcher)
         callStateMonitor = CallStateMonitor(this)
+        serviceScope.launch {
+            for (digit in dtmfChannel) {
+                if (stopping.get() || !audioStarted.get()) continue
+                dispatchDtmfDigit(
+                    digit = digit,
+                    isTestSession = isTestSession,
+                    callControlExecutor = callControlExecutor,
+                    audioBridge = audioBridge,
+                )
+            }
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -164,6 +177,7 @@ class CallBridgeService : Service() {
 
     override fun onDestroy() {
         stopping.set(true)
+        dtmfChannel.close()
         gate.close()
         callStateMonitor.stop()
         synchronized(this) { audioBridge.stop() }
@@ -332,7 +346,10 @@ class CallBridgeService : Service() {
                 serviceScope.launch {
                     shutdownSession(endCellularCall = !isTestSession, reason = "remote_${message.type}")
                 }
-            "dtmf" -> if (audioStarted.get()) message.digit?.firstOrNull()?.let(audioBridge::injectDtmf)
+            "dtmf" ->
+                if (audioStarted.get()) {
+                    message.digit?.firstOrNull()?.let { dtmfChannel.trySend(it) }
+                }
             "ended" ->
                 serviceScope.launch {
                     shutdownSession(endCellularCall = false, reason = message.reason ?: "remote_ended")
@@ -414,6 +431,7 @@ class CallBridgeService : Service() {
         reason: String,
     ) {
         if (!stopping.compareAndSet(false, true)) return
+        dtmfChannel.close()
         gate.close()
         callStateMonitor.stop()
         synchronized(this) { audioBridge.stop() }
@@ -443,6 +461,7 @@ class CallBridgeService : Service() {
         private const val TAG = "CallBridgeService"
         private const val ACCEPT_CONFIRM_TIMEOUT_MILLIS = 15_000L
         private const val SHUTDOWN_NOTIFY_TIMEOUT_MILLIS = 3_000L
+        private const val DTMF_QUEUE_CAPACITY = 32
         private const val ACTION_START_INCOMING = "io.sakurasou.renkei.START_CALL_BRIDGE"
         private const val ACTION_START_TEST = "io.sakurasou.renkei.START_TEST_CALL_BRIDGE"
         private const val ACTION_STOP = "io.sakurasou.renkei.STOP_CALL_BRIDGE"
@@ -506,6 +525,21 @@ private suspend fun CallControlExecutor.tryAcceptRingingCall(
     sawCellularActivity: Boolean,
     offHook: Boolean,
 ): Boolean = sawCellularActivity && !offHook && runCatching { acceptCall() }.getOrDefault(false)
+
+private suspend fun dispatchDtmfDigit(
+    digit: Char,
+    isTestSession: Boolean,
+    callControlExecutor: CallControlExecutor,
+    audioBridge: CallAudioBridge,
+) {
+    val sentOutOfBand = !isTestSession && callControlExecutor.sendDtmf(digit)
+    if (!sentOutOfBand) {
+        audioBridge.injectDtmf(digit)
+        delay(FALLBACK_DTMF_SPACING_MILLIS)
+    }
+}
+
+private const val FALLBACK_DTMF_SPACING_MILLIS = 200L
 
 private fun CallTransport?.sendControlSafely(message: CallControlMessage) {
     val sent = this?.sendControl(message) ?: false

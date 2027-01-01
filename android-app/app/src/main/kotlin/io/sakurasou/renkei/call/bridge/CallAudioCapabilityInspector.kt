@@ -25,6 +25,7 @@ constructor(
             hasAnswerPhoneCalls = hasPermission(Manifest.permission.ANSWER_PHONE_CALLS),
             hasCaptureAudioOutput = hasPermission(PERMISSION_CAPTURE_AUDIO_OUTPUT),
             hasModifyPhoneState = hasPermission(PERMISSION_MODIFY_PHONE_STATE),
+            hasControlInCallExperience = hasPermission(PERMISSION_CONTROL_INCALL_EXPERIENCE),
             hasTelephonyTxDevice = findTelephonyOutputDevice() != null,
             hasVoiceCallInputDevice = findTelephonyInputDevice() != null,
         )
@@ -52,5 +53,6 @@ constructor(
     private companion object {
         const val PERMISSION_CAPTURE_AUDIO_OUTPUT = "android.permission.CAPTURE_AUDIO_OUTPUT"
         const val PERMISSION_MODIFY_PHONE_STATE = "android.permission.MODIFY_PHONE_STATE"
+        const val PERMISSION_CONTROL_INCALL_EXPERIENCE = "android.permission.CONTROL_INCALL_EXPERIENCE"
     }
 }
