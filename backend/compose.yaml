@@ -45,8 +45,8 @@ services:
       CALL_QUIC_CERT_RELOAD_SECONDS: ${CALL_QUIC_CERT_RELOAD_SECONDS:-60}
     volumes:
       - renkei-data:/app/data
-      # Uncomment when CALL_QUIC_ENABLED=true (for Certbot symlinks, mount /etc/letsencrypt:/etc/letsencrypt:ro)
-      # - ${CALL_QUIC_CERT_DIR:-./certs}:/app/certs:ro
+      # Mount certificate directory (for Certbot symlinks, set CALL_QUIC_CERT_DIR=/etc/letsencrypt and mount to /etc/letsencrypt)
+      - ${CALL_QUIC_CERT_DIR:-./certs}:/app/certs:ro
 
 volumes:
   renkei-data:

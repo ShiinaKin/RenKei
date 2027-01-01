@@ -3,6 +3,7 @@
 .kotlin
 build
 data
+certs
 src/test
 .env
 .env.*

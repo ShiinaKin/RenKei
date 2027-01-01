@@ -10,4 +10,5 @@
 local.properties
 .kotlin
 /data
+/certs
 .env
