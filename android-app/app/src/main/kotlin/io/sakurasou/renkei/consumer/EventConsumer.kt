@@ -28,6 +28,7 @@ constructor(
         send(
             title = event.number,
             content = event.message,
+            category = CATEGORY_SMS,
         )
     }
 
@@ -35,6 +36,7 @@ constructor(
         send(
             title = event.number,
             content = "来电",
+            category = CATEGORY_CALL,
         )
     }
 
@@ -42,18 +44,26 @@ constructor(
         send(
             title = "RenKei 模拟通知",
             content = "这是一条从 Android 端发出的端到端测试消息。",
+            category = CATEGORY_TEST,
         )
     }
 
     private suspend fun send(
         title: String,
         content: String,
+        category: String,
     ) {
         val settings = settingsRepository.settings.first()
         require(settings.token.isNotBlank()) { "设备尚未注册" }
-        val payload = Json.encodeToString(ReportedMessage(title, content))
+        val payload = Json.encodeToString(ReportedMessage(title, content, category))
         val cipherText = cryptoKeyRepository.encryptWithPrivateKey(payload)
         renkeiClient.sendMessage(settings, settings.token, cipherText)
+    }
+
+    private companion object {
+        const val CATEGORY_SMS = "SMS"
+        const val CATEGORY_CALL = "CALL"
+        const val CATEGORY_TEST = "TEST"
     }
 }
 
@@ -61,4 +71,5 @@ constructor(
 internal data class ReportedMessage(
     val title: String,
     val content: String,
+    val category: String,
 )
