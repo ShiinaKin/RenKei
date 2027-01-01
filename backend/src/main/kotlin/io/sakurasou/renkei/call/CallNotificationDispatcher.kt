@@ -36,13 +36,15 @@ class CallNotificationDispatcher(
         callerNumber: String,
         webTokenFor: suspend (String) -> String?,
         eventId: String? = null,
+        callerName: String? = null,
     ): CallDeliverySummary =
         coroutineScope {
             val now = System.currentTimeMillis()
+            val callerLabel = formatCallerLabel(callerNumber, callerName)
             val jobs: Map<String, Delivery?> = if (eventId != null && messageStore != null) {
                 val message = Message(
                     deviceUniqueID = publisherDeviceId,
-                    title = callerNumber,
+                    title = callerLabel,
                     previewContent = "来电",
                     content = "来电",
                     timestamp = now,
@@ -60,7 +62,7 @@ class CallNotificationDispatcher(
                 async {
                     val outcome = sendOne(publisherDeviceId, subscriberId, job) {
                         val token = webTokenFor(subscriberId) ?: return@sendOne null
-                        incomingNotification(callerNumber, sessionId, token, job, now)
+                        incomingNotification(callerLabel, sessionId, token, job, now)
                     }
                     if (job != null) checkNotNull(messageStore).acknowledge(job, outcome)
                     outcome
@@ -73,7 +75,7 @@ class CallNotificationDispatcher(
         }
 
     private fun incomingNotification(
-        callerNumber: String,
+        callerLabel: String,
         sessionId: String,
         token: String,
         job: Delivery?,
@@ -81,11 +83,11 @@ class CallNotificationDispatcher(
     ): BarkNotification {
         val url = barkConfig?.callURL(token)?.toString()
         return BarkNotification(
-            title = "来电：$callerNumber",
+            title = "来电：$callerLabel",
             body = if (url != null) {
                 "点击打开 RenKei 实时语音通话页接听或忽略"
             } else {
-                "收到来自 $callerNumber 的来电（未配置 BARK_PUBLIC_BASE_URL，无法附带通话链接）"
+                "收到来自 $callerLabel 的来电（未配置 BARK_PUBLIC_BASE_URL，无法附带通话链接）"
             },
             url = url,
             group = barkConfig?.callGroup,
@@ -124,5 +126,14 @@ class CallNotificationDispatcher(
 
     private companion object {
         const val CALL_PUSH_ID = 0L
+
+        fun formatCallerLabel(
+            callerNumber: String,
+            callerName: String?,
+        ): String {
+            val number = callerNumber.trim().ifBlank { "未知号码" }
+            val name = callerName?.trim()?.takeIf { it.isNotBlank() && it != number }
+            return if (name != null) "$name ($number)" else number
+        }
     }
 }

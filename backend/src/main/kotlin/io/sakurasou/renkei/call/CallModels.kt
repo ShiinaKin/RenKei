@@ -7,6 +7,7 @@ import kotlinx.serialization.Serializable
 data class CreateCallSessionRequest(
     val callerNumber: String,
     val audioMode: String = "AUTO",
+    val callerName: String? = null,
 )
 
 @Serializable
@@ -29,6 +30,7 @@ data class RedeemCallSessionRequest(
 data class RedeemCallSessionResponse(
     val sessionId: String,
     val callerNumber: String,
+    val callerName: String? = null,
     val audioMode: String,
     val state: String,
     val sampleRate: Int = CallForwardingConfig.AUDIO_SAMPLE_RATE,
@@ -49,6 +51,7 @@ data class CallControlMessage(
     val token: String? = null,
     val sessionId: String? = null,
     val callerNumber: String? = null,
+    val callerName: String? = null,
     val state: String? = null,
     val audioMode: String? = null,
     val sampleRate: Int? = null,

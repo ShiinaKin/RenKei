@@ -55,16 +55,24 @@ class CallSessionManager(
         publisherDeviceId: String,
         callerNumber: String,
         audioMode: String,
+        callerName: String? = null,
     ): CreatedCallSession {
         val now = clock()
         val sessionId = randomToken(SESSION_ID_BYTES)
         val expiresAt = now + config.ringingSessionTtl.toMillis()
+        val normalizedCallerNumber = callerNumber.trim().ifBlank { "未知号码" }.take(MAX_CALLER_LENGTH)
+        val normalizedCallerName =
+            callerName
+                ?.trim()
+                ?.takeIf { it.isNotBlank() && it != normalizedCallerNumber }
+                ?.take(MAX_CALLER_LENGTH)
 
         val record =
             CallSessionRecord(
                 sessionId = sessionId,
                 publisherDeviceId = publisherDeviceId,
-                callerNumber = callerNumber.trim().ifBlank { "未知号码" }.take(MAX_CALLER_LENGTH),
+                callerNumber = normalizedCallerNumber,
+                callerName = normalizedCallerName,
                 audioMode = audioMode.trim().ifBlank { "AUTO" }.take(MAX_MODE_LENGTH),
                 expiresAtEpochMillis = expiresAt,
             )
@@ -114,6 +122,7 @@ class CallSessionManager(
             RedeemCallSessionResponse(
                 sessionId = record.sessionId,
                 callerNumber = record.callerNumber,
+                callerName = record.callerName,
                 audioMode = record.audioMode,
                 state = state,
                 codec = record.codec,
@@ -208,6 +217,7 @@ class CallSessionManager(
             }
             peer.sendControl(json.encodeToString(CallControlMessage(
                 type = "ready", sessionId = sessionId, callerNumber = record.callerNumber,
+                callerName = record.callerName,
                 state = state, audioMode = record.audioMode, codec = record.codec,
                 sampleRate = CallForwardingConfig.AUDIO_SAMPLE_RATE, transport = peer.transportName,
             )))
@@ -453,6 +463,7 @@ private class CallSessionRecord(
     val sessionId: String,
     val publisherDeviceId: String,
     val callerNumber: String,
+    val callerName: String?,
     var audioMode: String,
     @Volatile var expiresAtEpochMillis: Long,
 ) {

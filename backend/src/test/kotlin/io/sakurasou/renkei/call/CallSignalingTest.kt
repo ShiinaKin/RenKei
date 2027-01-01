@@ -258,7 +258,11 @@ class CallSignalingTest {
                 client.post("/call/sessions") {
                     header(HttpHeaders.Authorization, "Bearer $androidJwt")
                     contentType(ContentType.Application.Json)
-                    setBody(json.encodeToString(CreateCallSessionRequest("+86 13800138000", "TELEPHONY_DIRECT")))
+                    setBody(
+                        json.encodeToString(
+                            CreateCallSessionRequest("+86 13800138000", "TELEPHONY_DIRECT", callerName = "张三"),
+                        ),
+                    )
                 }
             assertEquals(HttpStatusCode.Created, createResponse.status)
             val created = json.decodeFromString<CreateCallSessionResponse>(createResponse.bodyAsText())
@@ -268,6 +272,7 @@ class CallSignalingTest {
             assertEquals(2, capturedPushes.map { it.url }.distinct().size)
             val push = capturedPushes.first()
             assertTrue(push.call)
+            assertEquals("来电：张三 (+86 13800138000)", push.title)
             assertEquals("timeSensitive", push.level)
             assertEquals("renkei 通话", push.group)
             assertEquals("https://renkei.example/assets/icon-call.png", push.icon)
@@ -284,6 +289,7 @@ class CallSignalingTest {
             val redeemed = json.decodeFromString<RedeemCallSessionResponse>(redeemResponse.bodyAsText())
             assertEquals(created.sessionId, redeemed.sessionId)
             assertEquals("+86 13800138000", redeemed.callerNumber)
+            assertEquals("张三", redeemed.callerName)
 
             val androidWs =
                 wsClient.webSocketSession("/call/ws/android/${created.sessionId}") {

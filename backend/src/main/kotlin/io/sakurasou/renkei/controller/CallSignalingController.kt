@@ -156,6 +156,7 @@ fun Route.authenticatedCallRoutes(
                     publisherDeviceId = publisherDeviceId,
                     callerNumber = request.callerNumber,
                     audioMode = request.audioMode,
+                    callerName = request.callerName,
                 )
             val notified =
                 callNotificationDispatcher.notifyIncomingCall(
@@ -164,6 +165,7 @@ fun Route.authenticatedCallRoutes(
                     callerNumber = request.callerNumber,
                     webTokenFor = { subscriber -> sessionManager.issueWebToken(created.sessionId, subscriber) },
                     eventId = eventId,
+                    callerName = request.callerName,
                 )
             callLogger.info(
                 "Created call session: sessionId={}, publisherRef={}, notifiedSubscribers={}",
