@@ -4,6 +4,7 @@
 
 - `android.permission.CAPTURE_AUDIO_OUTPUT`：使用 `AudioSource.VOICE_DOWNLINK` 无损采集蜂窝通话下行（对方声音），无环境噪音。
 - `android.permission.MODIFY_PHONE_STATE` / `MODIFY_AUDIO_ROUTING` / `CALL_AUDIO_INTERCEPTION`：配合设备 HAL 的 `incall_music_uplink` → `AUDIO_DEVICE_OUT_TELEPHONY_TX`，实现**无外放的纯软件通话上行注入**。
+- `android.permission.CONTROL_INCALL_EXPERIENCE`：允许 RenKei 作为非 UI 后台 `InCallService` 并行绑定到系统 Telecom（不替换默认拨号盘），通过 `Call.playDtmfTone()` 发送**原生运营商带外 DTMF 信令**（VoLTE RFC 2833 / RIL）。
 
 > 未安装本模块时，RenKei 的语音通话转发仍可正常工作，会自动回退至「免提声学回环」模式。
 
