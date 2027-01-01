@@ -4,6 +4,7 @@ import android.util.Log
 import io.sakurasou.renkei.module.IoDispatcher
 import io.sakurasou.renkei.module.dao.IncomingCallEventDAO
 import io.sakurasou.renkei.module.dao.SMSEventDAO
+import io.sakurasou.renkei.module.dao.BATCH_SIZE
 import io.sakurasou.renkei.module.entity.BaseEvent
 import io.sakurasou.renkei.network.ServerRequestException
 import kotlinx.coroutines.CancellationException
@@ -14,6 +15,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -45,16 +47,24 @@ constructor(
     private suspend fun listen() {
         while (currentCoroutineContext().isActive) {
             withTimeoutOrNull(POLL_INTERVAL_MILLIS) { trigger.receive() }
-            poll("queue") { pollDatabases() }
+            poll("queue") {
+                if (drainBatches { pollDatabases() }) {
+                    // Yield between bursts without making a full queue wait 30 seconds.
+                    delay(BURST_PAUSE_MILLIS)
+                    notifyNewEvent()
+                }
+            }
         }
     }
 
-    private suspend fun pollDatabases() {
+    private suspend fun pollDatabases(): Boolean {
+        var more = false
         // Unregistered devices have no destination. Do not spend the delivery retry budget.
-        if (!eventConsumer.isRegistered()) return
+        if (!eventConsumer.isRegistered()) return false
         poll("call") {
             incomingCallEventDAO.recoverExpiredBridges()
-            for (event in incomingCallEventDAO.findPending()) {
+            val batch = incomingCallEventDAO.findPending()
+            for (event in batch) {
                 incomingCallEventDAO.updateStatus(event.id, BaseEvent.Status.SENDING)
                 when (val outcome = attempt(event) { eventConsumer.onIncomingCallEvent(event) }) {
                     AttemptOutcome.Succeeded ->
@@ -72,9 +82,11 @@ constructor(
                         )
                 }
             }
+            if (batch.size == BATCH_SIZE) more = true
         }
         poll("sms") {
-            for (event in smsEventDAO.findPending()) {
+            val batch = smsEventDAO.findPending()
+            for (event in batch) {
                 smsEventDAO.updateSMSEventStatus(event.id, BaseEvent.Status.SENDING)
                 when (val outcome = attempt(event) { eventConsumer.onSMSEvent(event) }) {
                     AttemptOutcome.Succeeded ->
@@ -92,7 +104,9 @@ constructor(
                         )
                 }
             }
+            if (batch.size == BATCH_SIZE) more = true
         }
+        return more
     }
 
     private suspend fun poll(
@@ -120,7 +134,17 @@ constructor(
     private companion object {
         const val TAG = "EventDatabaseListener"
         const val POLL_INTERVAL_MILLIS = 30_000L
+        const val BURST_PAUSE_MILLIS = 1_000L
     }
+}
+
+private const val BATCH_BUDGET = 5
+
+internal suspend fun drainBatches(pollNext: suspend () -> Boolean): Boolean {
+    repeat(BATCH_BUDGET) {
+        if (!pollNext()) return false
+    }
+    return true
 }
 
 private sealed interface AttemptOutcome {

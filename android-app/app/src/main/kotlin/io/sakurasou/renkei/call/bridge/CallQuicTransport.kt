@@ -30,6 +30,7 @@ class CallQuicTransport private constructor(
     override val transportName: String = "quic"
 
     private val closed = AtomicBoolean(false)
+    private val released = AtomicBoolean(false)
     private val readyConfirmed = AtomicBoolean(false)
     private val readyLatch = CountDownLatch(1)
     private val writeLock = Any()
@@ -40,25 +41,27 @@ class CallQuicTransport private constructor(
         readerThread =
             thread(start = true, name = "RenKei-QuicControl") {
                 try {
-                    controlStream.inputStream.bufferedReader(Charsets.UTF_8).useLines { lines ->
-                        lines.forEach { rawLine ->
-                            val trimmed = rawLine.trim()
-                            if (trimmed.isNotEmpty() && !closed.get()) {
-                                decodeControl(trimmed)?.let(::handleDecodedControl)
-                            }
-                        }
-                    }
+                    val failure = runCatching { readControlFrames() }.exceptionOrNull()
                     readyLatch.countDown()
+                    if (failure is Error) throw failure
                     if (closed.compareAndSet(false, true) && readyConfirmed.get()) {
-                        listener.onClosing("quic_stream_closed")
+                        if (failure == null) listener.onClosing("quic_stream_closed") else listener.onFailure(failure)
                     }
-                } catch (error: IOException) {
-                    readyLatch.countDown()
-                    if (closed.compareAndSet(false, true) && readyConfirmed.get()) {
-                        listener.onFailure(error)
-                    }
+                } finally {
+                    close("reader_finished")
                 }
             }
+    }
+
+    private fun readControlFrames() {
+        controlStream.inputStream.bufferedReader(Charsets.UTF_8).useLines { lines ->
+            lines.forEach { rawLine ->
+                val trimmed = rawLine.trim()
+                if (trimmed.isNotEmpty() && !closed.get()) {
+                    decodeControl(trimmed)?.let(::handleDecodedControl)
+                }
+            }
+        }
     }
 
     private fun handleDecodedControl(message: CallControlMessage) {
@@ -71,7 +74,7 @@ class CallQuicTransport private constructor(
 
     private fun awaitReadyHandshake() {
         val signaled = readyLatch.await(CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-        if (!signaled || !readyConfirmed.get()) {
+        if (!signaled || !readyConfirmed.get() || closed.get()) {
             close("auth_handshake_failed")
             throw IOException("QUIC auth handshake failed or timed out")
         }
@@ -106,8 +109,10 @@ class CallQuicTransport private constructor(
     }
 
     override fun close(reason: String) {
-        if (!closed.compareAndSet(false, true)) return
-        readerThread?.interrupt()
+        closed.set(true)
+        readyLatch.countDown()
+        if (!released.compareAndSet(false, true)) return
+        readerThread?.takeUnless { it === Thread.currentThread() }?.interrupt()
         readerThread = null
         runCatching { controlOut.close() }
             .onFailure { Log.d(TAG, "Ignoring error closing QUIC control stream", it) }
@@ -143,52 +148,67 @@ class CallQuicTransport private constructor(
                 builder.customTrustManager(customTrustManager)
             }
             val connection = builder.build()
-            connection.connect()
-            check(connection.isDatagramExtensionEnabled) { "Server did not negotiate QUIC Datagram extension" }
-            connection.keepAlive(KEEP_ALIVE_SECONDS)
-
-            val controlStream = connection.createStream(true)
-            val transport =
-                CallQuicTransport(
-                    connection = connection,
-                    controlStream = controlStream,
-                    encodeControl = encodeControl,
-                    decodeControl = decodeControl,
-                    listener = listener,
-                )
-
-            connection.setDatagramHandler { bytes ->
-                if (!transport.closed.get() && bytes.isNotEmpty()) {
-                    listener.onAudioPacket(bytes)
-                }
-            }
-            connection.setConnectionListener(
-                object : ConnectionListener {
-                    override fun disconnected(event: ConnectionTerminatedEvent) {
-                        transport.readyLatch.countDown()
-                        if (transport.closed.compareAndSet(false, true) && transport.readyConfirmed.get()) {
-                            listener.onClosing(event.errorDescription() ?: "quic_closed")
-                        }
-                    }
+            var allocated: CallQuicTransport? = null
+            return initializeQuic(
+                cleanup = {
+                    val owner = allocated
+                    if (owner == null) connection.close() else owner.close("initialization_failed")
                 },
-            )
+            ) {
+                connection.connect()
+                check(connection.isDatagramExtensionEnabled) { "Server did not negotiate QUIC Datagram extension" }
+                connection.keepAlive(KEEP_ALIVE_SECONDS)
 
-            transport.startControlReader()
-            val authSent =
-                transport.sendControl(
-                    CallControlMessage(
-                        type = "auth",
-                        sessionId = sessionId,
-                        token = jwtToken,
-                    ),
+                val controlStream = connection.createStream(true)
+                val transport =
+                    CallQuicTransport(
+                        connection = connection,
+                        controlStream = controlStream,
+                        encodeControl = encodeControl,
+                        decodeControl = decodeControl,
+                        listener = listener,
+                    )
+
+                allocated = transport
+                connection.setDatagramHandler { bytes ->
+                    if (!transport.closed.get() && bytes.isNotEmpty()) {
+                        listener.onAudioPacket(bytes)
+                    }
+                }
+                connection.setConnectionListener(
+                    object : ConnectionListener {
+                        override fun disconnected(event: ConnectionTerminatedEvent) {
+                            transport.readyLatch.countDown()
+                            if (transport.closed.compareAndSet(false, true) && transport.readyConfirmed.get()) {
+                                listener.onClosing(event.errorDescription() ?: "quic_closed")
+                            }
+                        }
+                    },
                 )
-            if (!authSent) {
-                transport.close("auth_send_failed")
-                throw IOException("Unable to send QUIC auth handshake")
+
+                transport.startControlReader()
+                val authSent =
+                    transport.sendControl(
+                        CallControlMessage(
+                            type = "auth",
+                            sessionId = sessionId,
+                            token = jwtToken,
+                        ),
+                    )
+                if (!authSent) {
+                    transport.close("auth_send_failed")
+                    throw IOException("Unable to send QUIC auth handshake")
+                }
+                transport.awaitReadyHandshake()
+                listener.onOpen(transport)
+                transport
             }
-            transport.awaitReadyHandshake()
-            listener.onOpen(transport)
-            return transport
         }
     }
 }
+
+internal inline fun <T> initializeQuic(cleanup: () -> Unit, connect: () -> T): T =
+    runCatching { connect() }.onFailure { error ->
+        runCatching { cleanup() }.onFailure { error.addSuppressed(it) }
+        if (error is InterruptedException) Thread.currentThread().interrupt()
+    }.getOrThrow()

@@ -111,6 +111,7 @@ class BarkClientTest {
             val engine =
                 MockEngine { request ->
                     assertEquals("https://api.day.app/push", request.url.toString())
+                    assertEquals("delivery-42", request.headers["Idempotency-Key"])
                     assertEquals(ContentType.Application.Json, request.body.contentType)
                     assertEquals(ContentType.Application.Json.toString(), request.headers[HttpHeaders.Accept])
                     respond(
@@ -122,7 +123,7 @@ class BarkClientTest {
             val ktorClient = HttpClient(engine)
             val barkClient = BarkClient(config, ktorClient)
 
-            val result = barkClient.notifyNewMessage("abcDEF123", 42, BarkNotification("message body"))
+            val result = barkClient.notifyNewMessage("abcDEF123", 42, BarkNotification("message body", idempotencyKey = "delivery-42"))
 
             assertEquals(BarkPushResult.Accepted(42), result)
             barkClient.close()

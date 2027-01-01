@@ -28,6 +28,20 @@ import io.ktor.websocket.close
 import io.ktor.websocket.readBytes
 import io.ktor.websocket.readText
 import io.sakurasou.renkei.config.BarkConfig
+import io.sakurasou.renkei.controller.request.MessageCategory
+import io.sakurasou.renkei.db.DatabaseInit
+import io.sakurasou.renkei.model.entity.message.Message
+import io.sakurasou.renkei.model.dao.device.Devices
+import io.sakurasou.renkei.model.dao.message.MessageDAOImpl
+import io.sakurasou.renkei.model.dao.message.NotificationOutbox
+import io.sakurasou.renkei.model.dao.relation.SubcribeRelation
+import io.sakurasou.renkei.notification.MessageNotification
+import io.sakurasou.renkei.model.dao.message.Outcome
+import org.jetbrains.exposed.v1.jdbc.Database
+import org.jetbrains.exposed.v1.jdbc.insert
+import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import kotlinx.coroutines.runBlocking
+import kotlin.io.path.createTempDirectory
 import io.sakurasou.renkei.config.CallForwardingConfig
 import io.sakurasou.renkei.config.CallQuicConfig
 import io.sakurasou.renkei.controller.authenticatedCallRoutes
@@ -52,6 +66,72 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
 class CallSignalingTest {
+    @Test
+    fun partialPushQueuesOnlyTheFailedRecipientWithoutReplayingTheCallLink() = runBlocking {
+        val url = "jdbc:sqlite:" + createTempDirectory("renkei-call-delivery").resolve("test.db")
+        val db = Database.connect(url, driver = "org.sqlite.JDBC")
+        DatabaseInit.init(db)
+        transaction(db) {
+            for (device in listOf("phone", "a", "b")) {
+                Devices.insert {
+                    it[uniqueID] = device
+                    it[name] = device
+                    it[publicKey] = "test"
+                    it[platform] = if (device == "phone") "ANDROID" else "IOS"
+                }
+                if (device != "phone") SubcribeRelation.insert {
+                    it[providerDeviceID] = "phone"
+                    it[subcriberDeviceID] = device
+                }
+            }
+        }
+        val dao = MessageDAOImpl(db)
+        val relations = FakeSubscribeRelationDAO()
+        val targets = object : NotificationTargetDAO by FakeNotificationTargetDAO() {
+            override suspend fun getTarget(deviceUniqueID: String, provider: NotificationProvider) = deviceUniqueID
+        }
+        val sent = java.util.concurrent.ConcurrentHashMap<String, BarkNotification>()
+        val bark = object : BarkNotifier {
+            override suspend fun notifyNewMessage(
+                deviceKey: String, messageID: Long, message: BarkNotification,
+            ): BarkPushResult {
+                sent[deviceKey] = message
+                return if (deviceKey == "b" && message.call) BarkPushResult.Rejected(503, 503, "busy")
+                else BarkPushResult.Accepted(1)
+            }
+        }
+        val dispatcher = CallNotificationDispatcher(relations, targets, bark, messageStore = dao)
+        assertEquals(CallDeliverySummary(1, 1), dispatcher.notifyIncomingCall("phone", "s", "caller", "token", "evt"))
+        assertEquals(setOf("a", "b"), sent.keys.toSet())
+        val initialKey = assertNotNull(sent["b"]?.idempotencyKey)
+        sent.clear()
+        dispatcher.notifyIncomingCall("phone", "s2", "caller", "token2", "evt")
+        assertTrue(sent.isEmpty())
+        val job = transaction(db) { assertNotNull(NotificationOutbox.claim(System.currentTimeMillis() + 10_000L)) }
+        assertEquals("b", job.subscriber)
+        val worker = MessageNotification(relations, targets, bark)
+        val outcome = worker.deliver(job, dao)
+        assertEquals(Outcome.SENT, outcome)
+        dao.acknowledge(job, outcome)
+        assertEquals(setOf("b"), sent.keys.toSet())
+        assertEquals(initialKey, sent["b"]?.idempotencyKey)
+        assertEquals(false, sent["b"]?.call)
+        assertEquals(null, sent["b"]?.url)
+        assertEquals(null, transaction(db) { NotificationOutbox.claim(Long.MAX_VALUE) })
+        worker.close()
+
+        // Android's fallback reached the server before the delayed voice session request.
+        sent.clear()
+        val fallback = Message(deviceUniqueID = "phone", title = "caller", previewContent = "来电", content = "来电", timestamp = 1)
+        dao.saveMessage(fallback, "fallback-first", MessageCategory.CALL)
+        dispatcher.notifyIncomingCall("phone", "s3", "caller", "token3", "fallback-first")
+        assertTrue(sent.isEmpty())
+        transaction(db) {
+            val recipients = List(2) { assertNotNull(NotificationOutbox.claim(0)).subscriber }
+            assertEquals(setOf("a", "b"), recipients.toSet())
+        }
+    }
+
     private val json = Json { ignoreUnknownKeys = true }
     private val jwtSecret = "test-jwt-secret"
 

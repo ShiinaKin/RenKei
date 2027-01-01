@@ -6,6 +6,10 @@ import io.sakurasou.renkei.model.dao.device.Devices
 import io.sakurasou.renkei.model.dao.relation.SubcribeRelation
 import io.sakurasou.renkei.model.entity.message.Message
 import kotlin.io.path.createTempDirectory
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
@@ -16,6 +20,37 @@ import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 
 class NotificationOutboxTest {
+    @Test
+    fun concurrentUploadsShareOneReceipt() = runBlocking {
+        val url = "jdbc:sqlite:" + createTempDirectory("renkei-duplicates").resolve("test.db")
+        val database = Database.connect(url, driver = "org.sqlite.JDBC")
+        DatabaseInit.init(database)
+        transaction(database) {
+            Devices.insert {
+                it[uniqueID] = "phone"
+                it[name] = "phone"
+                it[publicKey] = "test"
+                it[platform] = "ANDROID"
+            }
+        }
+        val dao = MessageDAOImpl(database)
+        val payload = Message(deviceUniqueID = "phone", title = "test", previewContent = "a", content = "a", timestamp = 1)
+        val ids = List(12) {
+            async(Dispatchers.IO) { dao.saveMessage(payload, "same-event", MessageCategory.SMS) }
+        }.awaitAll()
+        assertEquals(1, ids.distinct().size)
+        assertEquals(1L, transaction(database) { Messages.selectAll().count() })
+    }
+
+    @Test
+    fun retriesOnlyTheAcknowledgementOnDatabaseFailure() = runBlocking {
+        var writes = 0
+        acknowledgeDelivery(Delivery(1, 2, "ios", null, 1), Outcome.SENT) {
+            if (++writes == 1) throw java.sql.SQLException("busy")
+        }
+        assertEquals(2, writes)
+    }
+
     @Test
     fun duplicatesAndWorkerRestartDoNotLosePendingRecipients() {
         val url = "jdbc:sqlite:" + createTempDirectory("renkei-outbox").resolve("test.db")

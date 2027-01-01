@@ -17,6 +17,7 @@ data class CreateCallSessionResponse(
     val quicUrl: String? = null,
     val expiresAtEpochMillis: Long,
     val notifiedSubscribers: Int,
+    val queuedSubscribers: Int = 0,
 )
 
 @Serializable

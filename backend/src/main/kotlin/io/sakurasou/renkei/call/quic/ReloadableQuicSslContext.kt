@@ -94,6 +94,8 @@ internal class ReloadableQuicSslContext(
     ): LoadedSslContext {
         val certificates = NettyPemLoader.parseCertificates(certBytes)
         require(certificates.isNotEmpty()) { "Certificate chain is empty: ${certFile.path}" }
+        // Do not replace a working context with a not-yet-valid or expired chain.
+        certificates.forEach { it.checkValidity() }
         val privateKey = NettyPemLoader.parsePrivateKey(keyBytes)
         verifyPrivateKeyMatchesCertificate(privateKey, certificates[0])
 

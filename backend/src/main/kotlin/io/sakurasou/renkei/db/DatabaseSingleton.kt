@@ -44,8 +44,11 @@ object DatabaseSingleton {
         DatabaseInit.init(database)
     }
 
-    suspend fun <T> dbQuery(block: suspend () -> T): T =
-        suspendTransaction(DIManager.getDIInstance().get()) {
+    suspend fun <T> dbQuery(
+        database: Database = DIManager.getDIInstance().get(),
+        block: suspend () -> T,
+    ): T =
+        suspendTransaction(database) {
             withContext(Dispatchers.IO) {
                 block()
             }

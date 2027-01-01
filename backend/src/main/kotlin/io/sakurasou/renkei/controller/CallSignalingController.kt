@@ -133,6 +133,11 @@ fun Route.authenticatedCallRoutes(
         post("sessions") {
             val publisherDeviceId = call.getDeviceUniqueID()
             val request = call.receive<CreateCallSessionRequest>()
+            val eventId = call.request.headers["X-RenKei-Event-Id"]
+            if (eventId != null && (eventId.isBlank() || eventId.length > 64)) {
+                call.respond(HttpStatusCode.BadRequest, "Invalid event ID")
+                return@post
+            }
             val created =
                 sessionManager.createSession(
                     publisherDeviceId = publisherDeviceId,
@@ -145,12 +150,13 @@ fun Route.authenticatedCallRoutes(
                     sessionId = created.sessionId,
                     callerNumber = request.callerNumber,
                     webToken = created.webToken,
+                    eventId = eventId,
                 )
             callLogger.info(
                 "Created call session: sessionId={}, publisherRef={}, notifiedSubscribers={}",
                 created.sessionId.take(8),
                 logReference(publisherDeviceId),
-                notified,
+                notified.accepted,
             )
             call.respond(
                 HttpStatusCode.Created,
@@ -160,7 +166,8 @@ fun Route.authenticatedCallRoutes(
                     codec = created.codec,
                     quicUrl = created.quicUrl,
                     expiresAtEpochMillis = created.expiresAtEpochMillis,
-                    notifiedSubscribers = notified,
+                    notifiedSubscribers = notified.accepted,
+                    queuedSubscribers = notified.queued,
                 ),
             )
         }

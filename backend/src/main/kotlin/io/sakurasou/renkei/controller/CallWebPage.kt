@@ -214,6 +214,7 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
     let activeCodec = 'pcm';
 
     let isAccepted = false;
+    let accepting = false;
     let isMuted = false;
     let audioConfirmed = false;
     let isEnded = false;
@@ -598,6 +599,7 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
       const AudioContextCtor = window.AudioContext || window.webkitAudioContext;
       audioCtx = new AudioContextCtor({ sampleRate: OPUS_SAMPLE_RATE });
       await audioCtx.resume();
+      if (isEnded) return;
       nextPlayTime = audioCtx.currentTime + 0.05;
       resamplePos = 0;
       pendingOpusFloat = [];
@@ -645,6 +647,7 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
     }
 
     function handleControlMessage(msg) {
+      if (isEnded) return;
       switch (msg.type) {
         case 'ready':
           transportReady = true;
@@ -656,7 +659,11 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
           updateMetrics();
           break;
         case 'peer':
-          if (!msg.connected && !isEnded) {
+          if (!msg.connected && (accepting || isAccepted || audioConfirmed)) {
+            markEnded('手机端连接已断开，麦克风已关闭');
+            return;
+          }
+          if (!msg.connected) {
             statusDetail.textContent = '手机端暂未在线，等待连接…';
           }
           break;
@@ -680,6 +687,7 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
           }
           break;
         case 'error':
+          if (accepting || isAccepted) markEnded('手机端音频异常，麦克风已关闭');
           showError(msg.message || '手机端音频通道异常');
           break;
         case 'ended':
@@ -803,7 +811,8 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
     }
 
     acceptBtn.onclick = async () => {
-      if (isAccepted || isEnded) return;
+      if (isAccepted || isEnded || accepting) return;
+      accepting = true;
       showError('');
       acceptBtn.disabled = true;
       setBadge('正在接通…', '');
@@ -817,9 +826,13 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
         sendControl({ type: 'accept', codec: activeCodec });
       } catch (err) {
         if (isEnded) { stopAudio(); return; }
+        stopAudio();
+        isAccepted = false;
         acceptBtn.disabled = false;
         setBadge('麦克风授权失败', 'ended');
         showError('无法打开麦克风，请在 Safari 浏览器允许麦克风权限后重试：' + (err && err.message ? err.message : err));
+      } finally {
+        accepting = false;
       }
     };
 

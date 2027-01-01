@@ -9,6 +9,16 @@ import org.junit.Test
 
 class DeliveryFailureTest {
     @Test
+    fun drainsFullPagesUntilPartialPageOrBudget() = kotlinx.coroutines.runBlocking {
+        var calls = 0
+        assertEquals(false, drainBatches { ++calls < 3 })
+        assertEquals(3, calls)
+        calls = 0
+        assertEquals(true, drainBatches { calls++; true })
+        assertEquals(5, calls)
+    }
+
+    @Test
     fun backsOffAndRedactsErrorBodies() {
         assertEquals(30_001L, deliveryFailure(0, IOException(), 1).nextRetryAt)
         assertEquals(60_001L, deliveryFailure(1, IOException(), 1).nextRetryAt)

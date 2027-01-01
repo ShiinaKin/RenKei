@@ -21,10 +21,10 @@ interface SMSEventDAO {
         SELECT * FROM sms_event
         WHERE status IN ('WAITING', 'FAILED', 'SENDING') AND next_retry_at <= :now
         ORDER BY created_time, id
-        LIMIT 20
+        LIMIT :limit
         """,
     )
-    suspend fun findPending(now: Long = getUTCTimestamp()): List<SMSEvent>
+    suspend fun findPending(now: Long = getUTCTimestamp(), limit: Int = BATCH_SIZE): List<SMSEvent>
 
     @Query("SELECT * FROM sms_event ORDER BY created_time DESC, id DESC LIMIT 1")
     suspend fun findLatest(): SMSEvent?
@@ -83,3 +83,5 @@ interface SMSEventDAO {
     @Query("DELETE FROM sms_event WHERE id = :id")
     suspend fun deleteSMSEventByID(id: Long): Int
 }
+
+internal const val BATCH_SIZE = 20

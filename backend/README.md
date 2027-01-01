@@ -33,11 +33,11 @@ docker run --rm \
 
 Dockerfile 使用 `eclipse-temurin:25-jdk` 编译 Fat JAR（已内置 `linux-x86_64`、`linux-aarch_64` 与 `osx-aarch_64` 的 Netty Quiche 原生库），并在 `eclipse-temurin:25-jre` 中运行；敏感配置均在运行时通过环境变量注入，`.env` 已排除在构建上下文之外。
 
-也可使用 Docker Compose（[`compose.yaml`](compose.yaml) 所有参数均带默认值，会自动读取同目录 `.env`）：
+也可使用 Docker Compose（[`compose.yaml`](compose.yaml) 要求填写 BASIC_AUTH_USERNAME、BASIC_AUTH_PASSWORD 和 JWT_SECRET，会自动读取同目录 `.env`）：
 
 ```shell
 cp .env.example .env
-# 编辑 .env 填入鉴权密钥、Bark 配置及可选 QUIC 配置
+# 编辑 .env，填入独立的注册账号、密码和 JWT 密钥，再按需配置 Bark 和 QUIC
 docker compose up -d --build
 docker compose logs -f backend
 docker compose down
@@ -56,7 +56,9 @@ Android 宿主机 -> POST /message/send -> 订阅关系查询
 
 - **端到端加密**：推送内容（含 `title`、`body`、`group`、`icon`、`url` 等字段）先序列化为 JSON，再使用 **AES-256-GCM**（每次推送生成全新 12 字符随机 IV）加密为 `ciphertext`，Bark 服务端与 APNs 无法读取明文。
 - **长消息一次性阅读页**：UTF-8 编码超过 2 KiB 的消息自动下发短预览 + 一次性阅读链接（`/notification-message#<token>`）。256-bit 令牌仅放在 URL Fragment 中不随页面请求上报，服务端仅保存其 SHA-256 摘要，默认 10 分钟后过期，首次兑换即失效。
-- **消息去重与事务型 Outbox 重试**：支持客户端 `eventId` 幂等去重；通知任务在消息入库同一事务中持久化至 `notification_outbox`（带 120 秒租约崩溃恢复），对传输错误及临时状态码（`429`、`5xx`）最多指数退避重试 6 次，且日志中不泄露 `device_key`。
+- **消息去重与重试**。后端按发布设备和 `eventId` 去重，在同一事务中保存消息和每台订阅设备的投递任务。对网络错误、`429` 和 `5xx` 按设备退避重试，正常情况下含首次投递最多尝试 6 次。进程退出后，未完成任务可在租约到期后恢复。租约至少 120 秒，并比 Bark 请求超时长至少 30 秒。
+- **来电补发**。建议先升级后端，再升级 Android。新版 Android 在真实来电请求中通过 `X-RenKei-Event-Id` 传递与普通提醒相同的事件 ID。后端把来电号码作为消息标题保存，按设备报告即时接受数 `notifiedSubscribers` 和等待补发数 `queuedSubscribers`。补发仅发送普通来电提醒，不保存或重发接听链接。没有该请求头的旧版客户端和测试会话沿用即时推送。
+- **重复投递的边界**。后端收到 Bark 成功响应后会优先重试数据库写回。每个投递任务在重试时复用同一 `Idempotency-Key`。如果进程在 Bark 接受请求后、写回前突然退出，且上游不按该键去重，仍可能收到重复提醒。
 
 ### 短信与通话独立分组及图标
 

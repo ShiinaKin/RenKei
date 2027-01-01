@@ -51,6 +51,32 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
 class CallQuicServerTest {
+    @Test
+    fun invalidValidityWindowKeepsActiveContext() {
+        val dir = createTempDirectory("renkei-validity").toFile()
+        try {
+            val cert = File(dir, "cert.pem")
+            val key = File(dir, "key.pem")
+            val now = java.time.Instant.now()
+            fun install(start: Long, end: Long) {
+                val pair = CertificateBuilder().ecp256().subject("CN=localhost").setIsCertificateAuthority(true)
+                    .notBefore(now.plusSeconds(start)).notAfter(now.plusSeconds(end)).buildSelfSigned()
+                cert.writeText(encodePem("CERTIFICATE", pair.certificate.encoded))
+                key.writeText(encodePem("PRIVATE KEY", pair.keyPair.private.encoded))
+            }
+            install(-3600, 3600)
+            val loader = ReloadableQuicSslContext(cert, key, listOf("h3"))
+            val original = loader.current()
+            for ((start, end) in listOf(-7200L to -3600L, 3600L to 7200L)) {
+                install(start, end)
+                assertFalse(loader.reloadIfChanged())
+                kotlin.test.assertSame(original, loader.current())
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     private val json = Json { ignoreUnknownKeys = true; explicitNulls = false }
     private val jwtSecret = "test-quic-jwt-secret"
 

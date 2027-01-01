@@ -36,6 +36,8 @@ object AuthConfig {
         basicUsername: String,
         basicPassword: String,
     ) {
+        require(basicUsername.isNotBlank()) { "BASIC_AUTH_USERNAME is required" }
+        checkSecret("BASIC_AUTH_PASSWORD", basicPassword)
         this.basicUsername = basicUsername
         this.basicPassword = basicPassword
     }
@@ -53,9 +55,16 @@ object JwtConfig {
         jwtAudience: String,
         jwtRealm: String,
     ) {
+        checkSecret("JWT_SECRET", jwtSecret)
         this.secret = jwtSecret
         this.issuer = jwtIssuer
         this.audience = jwtAudience
         this.realm = jwtRealm
+    }
+}
+
+private fun checkSecret(name: String, value: String) {
+    require(value.isNotBlank() && !value.trim().startsWith("change-me", ignoreCase = true)) {
+        "$name must be set to a non-placeholder value"
     }
 }

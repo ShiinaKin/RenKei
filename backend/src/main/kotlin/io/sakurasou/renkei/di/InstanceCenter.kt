@@ -35,7 +35,8 @@ object InstanceCenter {
         val callConfig = application.loadCallForwardingConfig()
         diOperation {
             regist<DeviceDAO> { DeviceDAOImpl() }
-            regist<MessageDAO> { MessageDAOImpl() }
+            regist { MessageDAOImpl() }
+            regist<MessageDAO> { it.get<MessageDAOImpl>() }
             regist<MessageAccessTokenDAO> { SqlMessageAccessTokenDAO() }
             regist<SubcribeRelationDAO> { SubcribeRelationDAOImpl() }
             regist<NotificationTargetDAO> { SqlNotificationTargetDAO() }
@@ -45,6 +46,7 @@ object InstanceCenter {
             regist { CallSessionManager(callConfig) }
             regist { scope ->
                 CallNotificationDispatcher(
+                    messageStore = scope.get(),
                     subscribeRelationDAO = scope.get(),
                     notificationTargetDAO = scope.get(),
                     barkNotifier = scope.get(),

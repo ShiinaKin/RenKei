@@ -18,6 +18,19 @@ class CallSignalingClientTest {
     private lateinit var server: MockWebServer
     private lateinit var client: CallSignalingClient
 
+    @Test
+    fun quicInitializationReleasesOnFailureOnly() {
+        var releases = 0
+        assertEquals("connected", initializeQuic({ releases++ }) { "connected" })
+        assertEquals(0, releases)
+        val failure = runCatching {
+            initializeQuic<Unit>({ releases++; error("cleanup") }) { error("handshake") }
+        }.exceptionOrNull()
+        assertEquals(1, releases)
+        assertEquals("handshake", failure?.message)
+        assertEquals("cleanup", failure?.suppressed?.single()?.message)
+    }
+
     @Before
     fun setUp() {
         server = MockWebServer()
@@ -43,19 +56,23 @@ class CallSignalingClientTest {
                           "sessionId": "sess-123",
                           "sampleRate": 16000,
                           "expiresAtEpochMillis": 999999,
-                          "notifiedSubscribers": 1
+                          "notifiedSubscribers": 1,
+                          "queuedSubscribers": 2
                         }
                         """.trimIndent(),
                     ),
             )
 
-            val response = client.createSession(settings(), "+86 13800138000", CallAudioMode.TELEPHONY_DIRECT)
+            val response =
+                client.createSession(settings(), "+86 13800138000", CallAudioMode.TELEPHONY_DIRECT, "event-1")
             val request = server.takeRequest()
             val body = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
 
             assertEquals("sess-123", response.sessionId)
             assertEquals(16_000, response.sampleRate)
             assertEquals(1, response.notifiedSubscribers)
+            assertEquals(2, response.queuedSubscribers)
+            assertEquals("event-1", request.getHeader("X-RenKei-Event-Id"))
             assertEquals("/call/sessions", request.path)
             assertEquals("Bearer device-token", request.getHeader("Authorization"))
             assertEquals("+86 13800138000", body.getValue("callerNumber").jsonPrimitive.content)

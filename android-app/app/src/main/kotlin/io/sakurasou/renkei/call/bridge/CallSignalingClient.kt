@@ -7,6 +7,7 @@ import io.sakurasou.renkei.settings.AppSettings
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -33,6 +34,7 @@ data class CreateCallSessionResponse(
     val quicUrl: String? = null,
     val expiresAtEpochMillis: Long,
     val notifiedSubscribers: Int = 0,
+    val queuedSubscribers: Int = 0,
 )
 
 @Serializable
@@ -73,6 +75,7 @@ constructor(
         settings: AppSettings,
         callerNumber: String,
         audioMode: CallAudioMode,
+        eventId: String? = null,
     ): CreateCallSessionResponse =
         withContext(ioDispatcher) {
             require(settings.token.isNotBlank()) { "设备尚未注册，无法创建通话会话" }
@@ -81,6 +84,7 @@ constructor(
                 Request
                     .Builder()
                     .url(httpEndpoint(settings, "call/sessions"))
+                    .apply { if (eventId != null) header("X-RenKei-Event-Id", eventId) }
                     .header("Authorization", "Bearer ${settings.token}")
                     .post(json.encodeToString(payload).toRequestBody(JSON_MEDIA_TYPE))
                     .build()
@@ -133,6 +137,9 @@ constructor(
                             listener = listener,
                         )
                     }.onFailure { error ->
+                        if (error is CancellationException || error is InterruptedException || error is Error) {
+                            throw error
+                        }
                         Log.w(TAG, "QUIC transport failed, falling back to WSS: ${error.message}")
                     }.getOrNull()
                 if (quicTransport != null) {

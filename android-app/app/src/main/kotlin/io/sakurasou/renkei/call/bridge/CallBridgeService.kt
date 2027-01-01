@@ -125,7 +125,12 @@ class CallBridgeService : Service() {
                     return START_NOT_STICKY
                 }
                 runCatching {
-                    startBridgeSession(caller, intent.action == ACTION_START_TEST, eventId)
+                    startBridgeSession(
+                        caller,
+                        intent.action == ACTION_START_TEST,
+                        eventId,
+                        intent.getStringExtra(EXTRA_DELIVERY_ID),
+                    )
                 }.onFailure { error ->
                     if (error is Error) throw error
                     Log.e(TAG, "Unable to start foreground bridge", error)
@@ -161,6 +166,7 @@ class CallBridgeService : Service() {
         callerNumber: String,
         testMode: Boolean,
         eventId: Long,
+        deliveryId: String?,
     ) {
         audioStarted.set(false)
         isTestSession = testMode
@@ -183,8 +189,9 @@ class CallBridgeService : Service() {
                     } else {
                         capabilityInspector.inspect().resolveEffectiveMode(settings.callAudioMode)
                     }
-                val created = signalingClient.createSession(settings, callerNumber, mode)
-                finishBridgeEvent(callEvents, eventListener, eventId, created.notifiedSubscribers > 0)
+                val created = signalingClient.createSession(settings, callerNumber, mode, deliveryId)
+                val accepted = created.notifiedSubscribers > 0 || created.queuedSubscribers > 0
+                finishBridgeEvent(callEvents, eventListener, eventId, accepted)
                 if (stopping.get()) {
                     signalingClient.notifySessionEnded(settings, created.sessionId, "cancelled")
                     return@launch
@@ -423,6 +430,7 @@ class CallBridgeService : Service() {
         private const val ACTION_START_INCOMING = "io.sakurasou.renkei.START_CALL_BRIDGE"
         private const val ACTION_START_TEST = "io.sakurasou.renkei.START_TEST_CALL_BRIDGE"
         private const val ACTION_STOP = "io.sakurasou.renkei.STOP_CALL_BRIDGE"
+        private const val EXTRA_DELIVERY_ID = "delivery_id"
         private const val EXTRA_EVENT_ID = "incoming_event_id"
         private const val EXTRA_CALLER_NUMBER = "caller_number"
 
@@ -433,12 +441,14 @@ class CallBridgeService : Service() {
             context: Context,
             callerNumber: String,
             eventId: Long,
+            deliveryId: String,
         ): Boolean {
             val intent =
                 Intent(context, CallBridgeService::class.java)
                     .setAction(ACTION_START_INCOMING)
                     .putExtra(EXTRA_CALLER_NUMBER, callerNumber)
                     .putExtra(EXTRA_EVENT_ID, eventId)
+                    .putExtra(EXTRA_DELIVERY_ID, deliveryId)
             return runCatching { context.startForegroundService(intent) }
                 .onFailure { Log.e(TAG, "Unable to start CallBridgeService for incoming call", it) }.isSuccess
         }
@@ -518,7 +528,9 @@ private fun CallBridgeSnapshot.toRinging(
         activeAudioMode = mode,
         activeCodec = created.codec,
         statusMessage =
-            if (created.notifiedSubscribers > 0) {
+            if (created.queuedSubscribers > 0) {
+                "Bark 已接受来电提醒 " + created.notifiedSubscribers + " 台，另有 " + created.queuedSubscribers + " 台等待补发普通提醒。"
+            } else if (created.notifiedSubscribers > 0) {
                 "已推送 Bark 来电提醒，等待网页端接听…"
             } else {
                 "会话已创建（未找到已订阅的 Bark 目标），等待网页端连接…"

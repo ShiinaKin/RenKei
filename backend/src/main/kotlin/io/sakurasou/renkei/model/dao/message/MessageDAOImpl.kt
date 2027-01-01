@@ -7,6 +7,12 @@ import io.sakurasou.renkei.model.dao.relation.SubcribeRelation
 import io.sakurasou.renkei.model.entity.device.DevicePlatform
 import io.sakurasou.renkei.model.entity.message.Message
 import java.sql.SQLException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import org.jetbrains.exposed.v1.jdbc.Database
+import io.sakurasou.renkei.di.DIManager
+import io.sakurasou.renkei.di.get
 import org.jetbrains.exposed.v1.core.JoinType
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
@@ -15,22 +21,53 @@ import org.jetbrains.exposed.v1.jdbc.insertAndGetId
 import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.selectAll
 
-class MessageDAOImpl : MessageDAO {
+class MessageDAOImpl(private val database: Database? = null) : MessageDAO {
+    private val eventLocks = Array(64) { Mutex() }
+
+    private suspend fun <T> query(block: suspend () -> T): T =
+        DatabaseSingleton.dbQuery(database ?: DIManager.getDIInstance().get(), block)
+
     override suspend fun saveMessage(
         message: Message,
         eventId: String?,
         category: MessageCategory?,
-    ): Long =
-        try {
-            DatabaseSingleton.dbQuery { storeMessage(message, eventId, category) }
-        } catch (error: RuntimeException) {
-            if (eventId != null && error.hasSqlCause()) {
-                DatabaseSingleton.dbQuery { findMessageIdByEventId(message.deviceUniqueID, eventId) }
-                    ?: throw error
-            } else {
-                throw error
+    ): Long = persist(message, eventId, category, onDuplicate = { it }) { it }
+
+    internal suspend fun reserveCall(message: Message, eventId: String, leaseMillis: Long): List<Delivery> =
+        persist(message, eventId, MessageCategory.CALL, onDuplicate = { emptyList() }) { id ->
+            NotificationOutbox.reserveCall(id, System.currentTimeMillis() + leaseMillis)
+        }
+
+    internal suspend fun acknowledge(job: Delivery, outcome: Outcome) {
+        acknowledgeDelivery(job, outcome) {
+            query { NotificationOutbox.finish(job, outcome, System.currentTimeMillis()) }
+        }
+    }
+
+    // Resolve only conflicts for a committed row with this publisher and event ID.
+    // A separate transaction is necessary after a failed INSERT.
+    private suspend fun <T> persist(
+        message: Message,
+        eventId: String?,
+        category: MessageCategory?,
+        onDuplicate: (Long) -> T,
+        afterInsert: (Long) -> T,
+    ): T {
+        suspend fun save() = query { storeMessage(message, eventId, category, onDuplicate, afterInsert) }
+        if (eventId == null) return save()
+        val stripe = (message.deviceUniqueID.hashCode() xor eventId.hashCode()) and (eventLocks.size - 1)
+        return eventLocks[stripe].withLock {
+            try {
+                save()
+            } catch (error: Exception) {
+                if (error is CancellationException || !error.hasSqlCause()) throw error
+                query {
+                    val existing = findMessageIdByEventId(message.deviceUniqueID, eventId) ?: throw error
+                    onDuplicate(existing)
+                }
             }
         }
+    }
 
     internal fun findMessageIdByEventId(
         deviceUniqueID: String,
@@ -44,7 +81,19 @@ class MessageDAOImpl : MessageDAO {
             ?.get(Messages.id)
             ?.value
 
-    internal fun storeMessage(message: Message, eventId: String?, category: MessageCategory?): Long {
+    internal fun storeMessage(message: Message, eventId: String?, category: MessageCategory?): Long =
+        storeMessage(message, eventId, category, onDuplicate = { it }) { it }
+
+    private fun <T> storeMessage(
+        message: Message,
+        eventId: String?,
+        category: MessageCategory?,
+        onDuplicate: (Long) -> T,
+        afterInsert: (Long) -> T,
+    ): T {
+        if (eventId != null) {
+            findMessageIdByEventId(message.deviceUniqueID, eventId)?.let { return onDuplicate(it) }
+        }
         val deviceID =
             Devices
                 .selectAll()
@@ -52,12 +101,6 @@ class MessageDAOImpl : MessageDAO {
                 .singleOrNull()
                 ?.get(Devices.id)
                 ?: error("Unknown device: ${message.deviceUniqueID}")
-
-        if (eventId != null) {
-            Messages.select(Messages.id)
-                .where { (Messages.deviceID eq deviceID) and (Messages.eventId eq eventId) }
-                .singleOrNull()?.let { return it[Messages.id].value }
-        }
 
         val messageId =
             Messages.insertAndGetId {
@@ -83,11 +126,11 @@ class MessageDAOImpl : MessageDAO {
                 it[NotificationOutbox.category] = category?.name
             }
         }
-        return messageId.value
+        return afterInsert(messageId.value)
     }
 
     override suspend fun getMessageById(id: Long): Message? =
-        DatabaseSingleton.dbQuery {
+        query {
             Messages
                 .innerJoin(Devices)
                 .selectAll()

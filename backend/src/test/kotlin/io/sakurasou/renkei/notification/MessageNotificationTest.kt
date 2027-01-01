@@ -64,7 +64,7 @@ class MessageNotificationTest {
             notification.dispatch("publisher", 42, "10086", "message preview")
 
             assertEquals(
-                listOf(BarkRequest("barkKey123", 42, BarkNotification("message preview", title = "10086"))),
+                listOf(BarkRequest("barkKey123", 42, BarkNotification("message preview", title = "10086", idempotencyKey = "renkei-0-42-1"))),
                 bark.requests,
             )
             notification.close()

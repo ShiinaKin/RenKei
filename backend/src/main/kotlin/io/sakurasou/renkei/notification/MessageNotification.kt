@@ -2,6 +2,7 @@ package io.sakurasou.renkei.notification
 
 import io.sakurasou.renkei.config.BarkConfig
 import io.sakurasou.renkei.db.DatabaseSingleton
+import io.sakurasou.renkei.model.dao.message.acknowledgeDelivery
 import io.sakurasou.renkei.model.dao.message.Delivery
 import io.sakurasou.renkei.model.dao.message.MessageDAO
 import io.sakurasou.renkei.model.dao.message.NotificationOutbox
@@ -46,16 +47,17 @@ class MessageNotification(
     }
 
     fun start(messages: MessageDAO) {
+        val lease = maxOf(120_000L, (barkConfig?.requestTimeout?.toMillis() ?: 0L) + 30_000L)
         scope.launch {
             while (isActive) {
                 try {
-                    val job = DatabaseSingleton.dbQuery { NotificationOutbox.claim(System.currentTimeMillis()) }
+                    val job = DatabaseSingleton.dbQuery { NotificationOutbox.claim(System.currentTimeMillis(), lease) }
                     if (job == null) {
                         withTimeoutOrNull(5_000L) { wakeups.receive() }
                         continue
                     }
                     val outcome = deliver(job, messages)
-                    DatabaseSingleton.dbQuery { NotificationOutbox.finish(job, outcome, System.currentTimeMillis()) }
+                    acknowledgeDelivery(job, outcome)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
@@ -70,7 +72,7 @@ class MessageNotification(
         return try {
             val message = messages.getMessageById(job.messageId) ?: return Outcome.SKIPPED
             if (!subscribeRelationDAO.isSubscribed(message.deviceUniqueID, job.subscriber)) return Outcome.SKIPPED
-            notifyBarkTarget(job.subscriber, job.messageId, message.title, message.content, job.category)
+            notifyBarkTarget(job.subscriber, job.messageId, message.title, message.content, job.category, job.deliveryKey(message.timestamp))
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -85,6 +87,7 @@ class MessageNotification(
         title: String,
         content: String,
         category: MessageCategory?,
+        key: String,
     ): Outcome {
         val deviceKey =
             notificationTargetDAO.getTarget(subscriberDeviceID, NotificationProvider.BARK)
@@ -94,6 +97,7 @@ class MessageNotification(
                 }
 
         val notification = buildNotification(subscriberDeviceID, messageID, title, content, category)
+            .copy(idempotencyKey = key)
 
         return when (val result = barkNotifier.notifyNewMessage(deviceKey, messageID, notification)) {
             is BarkPushResult.Accepted -> Outcome.SENT

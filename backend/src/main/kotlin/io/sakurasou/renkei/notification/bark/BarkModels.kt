@@ -70,4 +70,5 @@ data class BarkNotification(
     val level: String? = null,
     val sound: String? = null,
     val notificationId: String? = null,
+    val idempotencyKey: String? = null,
 )

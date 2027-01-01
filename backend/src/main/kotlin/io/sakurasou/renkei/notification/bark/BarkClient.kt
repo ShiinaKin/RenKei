@@ -40,6 +40,7 @@ class BarkClient(
             httpClient.post(config.pushEndpoint.toString()) {
                 contentType(ContentType.Application.Json)
                 header(HttpHeaders.Accept, ContentType.Application.Json.toString())
+                message.idempotencyKey?.let { header("Idempotency-Key", it) }
                 setBody(payload)
             }
         val httpStatus = response.status.value

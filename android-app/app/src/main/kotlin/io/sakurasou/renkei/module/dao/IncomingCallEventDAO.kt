@@ -20,10 +20,10 @@ interface IncomingCallEventDAO {
         SELECT * FROM incoming_call_event
         WHERE status IN ('WAITING', 'FAILED', 'SENDING') AND next_retry_at <= :now
         ORDER BY created_time, id
-        LIMIT 20
+        LIMIT :limit
         """,
     )
-    suspend fun findPending(now: Long = getUTCTimestamp()): List<IncomingCallEvent>
+    suspend fun findPending(now: Long = getUTCTimestamp(), limit: Int = BATCH_SIZE): List<IncomingCallEvent>
 
     @Query("SELECT * FROM incoming_call_event ORDER BY created_time DESC, id DESC LIMIT 1")
     fun observeLatest(): Flow<IncomingCallEvent?>

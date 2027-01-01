@@ -17,8 +17,8 @@ fun main(args: Array<String>) {
 }
 
 fun Application.mainModule() {
-    configureDatabase()
     configureAuth()
+    configureDatabase()
     configureDependencies()
     configureHttp()
     configureMonitoring()

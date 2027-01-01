@@ -74,22 +74,22 @@ class IncomingCallScreeningService : CallScreeningService() {
             val settings = runCatching { settingsRepository.settings.first() }.getOrNull()
             val bridgeEnabled = settings != null && settings.callForwardingEnabled && settings.token.isNotBlank()
             runCatching {
-                val id = incomingCallEventDAO.save(
-                    IncomingCallEvent(
-                        number = receipt.callerNumber,
-                        status = if (bridgeEnabled) BaseEvent.Status.BRIDGING else BaseEvent.Status.WAITING,
-                        nextRetryAt =
-                            if (bridgeEnabled) {
-                                System.currentTimeMillis() + BRIDGE_RECOVERY_TIMEOUT_MILLIS
-                            } else {
-                                0L
-                            },
-                        createdTime = receipt.receivedAtEpochMillis,
-                    ),
+                val event = IncomingCallEvent(
+                    number = receipt.callerNumber,
+                    status = if (bridgeEnabled) BaseEvent.Status.BRIDGING else BaseEvent.Status.WAITING,
+                    nextRetryAt =
+                        if (bridgeEnabled) System.currentTimeMillis() + BRIDGE_RECOVERY_TIMEOUT_MILLIS else 0L,
+                    createdTime = receipt.receivedAtEpochMillis,
                 )
+                val id = incomingCallEventDAO.save(event)
                 val bridgeStarted =
                     bridgeEnabled &&
-                        CallBridgeService.startForIncomingCall(applicationContext, receipt.callerNumber, id)
+                        CallBridgeService.startForIncomingCall(
+                            applicationContext,
+                            receipt.callerNumber,
+                            id,
+                            event.eventId,
+                        )
                 if (!bridgeStarted) {
                     if (bridgeEnabled) incomingCallEventDAO.finishBridge(id, BaseEvent.Status.WAITING)
                     eventDatabaseListener.notifyNewEvent()
