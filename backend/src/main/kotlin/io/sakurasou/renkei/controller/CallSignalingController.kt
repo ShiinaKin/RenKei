@@ -3,9 +3,12 @@ package io.sakurasou.renkei.controller
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.withCharset
+import io.ktor.server.application.ApplicationCall
 import io.ktor.server.request.receive
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
+import io.ktor.server.response.respondBytes
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
@@ -39,6 +42,21 @@ private val callJson =
     }
 private val callLogger = LoggerFactory.getLogger("CallSignalingController")
 private const val WEB_AUTH_TIMEOUT_MILLIS = 10_000L
+private const val IMMUTABLE_ASSET_CACHE_CONTROL = "public, max-age=31536000, immutable"
+private val CALL_CSS_CONTENT_TYPE = ContentType.Text.CSS.withCharset(Charsets.UTF_8)
+private val CALL_JS_CONTENT_TYPE = ContentType.Text.JavaScript.withCharset(Charsets.UTF_8)
+
+private suspend fun ApplicationCall.respondCallStaticAsset(
+    bytes: ByteArray,
+    contentType: ContentType,
+    version: String,
+) {
+    val cacheControl =
+        if (request.queryParameters["v"] == version) IMMUTABLE_ASSET_CACHE_CONTROL else "no-cache"
+    response.header(HttpHeaders.CacheControl, cacheControl)
+    response.header("X-Content-Type-Options", "nosniff")
+    respondBytes(bytes, contentType, HttpStatusCode.OK)
+}
 
 fun Route.publicCallRoutes(sessionManager: CallSessionManager) {
     route("call") {
@@ -46,12 +64,25 @@ fun Route.publicCallRoutes(sessionManager: CallSessionManager) {
             call.response.header(HttpHeaders.CacheControl, "no-store")
             call.response.header("Referrer-Policy", "no-referrer")
             call.response.header("X-Robots-Tag", "noindex, nofollow")
+            call.response.header("X-Content-Type-Options", "nosniff")
             val quicOrigin = sessionManager.config.quic?.publicOrigin?.let { " $it" }.orEmpty()
             call.response.header(
                 "Content-Security-Policy",
-                "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self' ws: wss:$quicOrigin",
+                "default-src 'none'; img-src 'self'; style-src 'self'; script-src 'self'; worker-src 'self'; connect-src 'self' ws: wss:$quicOrigin",
             )
-            call.respondText(CALL_WEB_PAGE, ContentType.Text.Html, HttpStatusCode.OK)
+            call.respondText(CallWebAssets.indexHtml, ContentType.Text.Html, HttpStatusCode.OK)
+        }
+
+        get("call.css") {
+            call.respondCallStaticAsset(CallWebAssets.cssBytes, CALL_CSS_CONTENT_TYPE, CallWebAssets.cssVersion)
+        }
+
+        get("call.js") {
+            call.respondCallStaticAsset(CallWebAssets.jsBytes, CALL_JS_CONTENT_TYPE, CallWebAssets.jsVersion)
+        }
+
+        get("audio-worklet.js") {
+            call.respondCallStaticAsset(CallWebAssets.workletBytes, CALL_JS_CONTENT_TYPE, CallWebAssets.workletVersion)
         }
 
         post("redeem") {

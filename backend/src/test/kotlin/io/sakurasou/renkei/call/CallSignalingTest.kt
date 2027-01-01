@@ -44,6 +44,7 @@ import kotlinx.coroutines.runBlocking
 import kotlin.io.path.createTempDirectory
 import io.sakurasou.renkei.config.CallForwardingConfig
 import io.sakurasou.renkei.config.CallQuicConfig
+import io.sakurasou.renkei.controller.CallWebAssets
 import io.sakurasou.renkei.controller.authenticatedCallRoutes
 import io.sakurasou.renkei.controller.publicAssetRoutes
 import io.sakurasou.renkei.controller.publicCallRoutes
@@ -220,9 +221,38 @@ class CallSignalingTest {
 
             val pageResponse = client.get("/call")
             assertEquals(HttpStatusCode.OK, pageResponse.status)
+            val pageCsp = assertNotNull(pageResponse.headers["Content-Security-Policy"])
+            assertTrue(pageCsp.contains("script-src 'self'"))
+            assertTrue(pageCsp.contains("style-src 'self'"))
+            assertTrue(pageCsp.contains("worker-src 'self'"))
+            assertTrue(!pageCsp.contains("unsafe-inline"))
             val pageBody = pageResponse.bodyAsText()
             assertTrue(pageBody.contains("RenKei 语音通话"))
-            assertTrue(pageBody.contains("""<script data-cfasync="false">"""))
+            assertTrue(pageBody.contains("""href="/call/call.css?v=${CallWebAssets.cssVersion}""""))
+            assertTrue(pageBody.contains("""data-cfasync="false" defer src="/call/call.js?v=${CallWebAssets.jsVersion}""""))
+            assertTrue(pageBody.contains("""data-worklet-url="/call/audio-worklet.js?v=${CallWebAssets.workletVersion}""""))
+
+            val cssResponse = client.get("/call/call.css?v=${CallWebAssets.cssVersion}")
+            assertEquals(HttpStatusCode.OK, cssResponse.status)
+            assertTrue(cssResponse.headers[HttpHeaders.ContentType]?.startsWith("text/css") == true)
+            assertEquals("public, max-age=31536000, immutable", cssResponse.headers[HttpHeaders.CacheControl])
+            assertTrue(cssResponse.bodyAsText().contains(".controls"))
+
+            val jsResponse = client.get("/call/call.js?v=${CallWebAssets.jsVersion}")
+            assertEquals(HttpStatusCode.OK, jsResponse.status)
+            assertTrue(jsResponse.headers[HttpHeaders.ContentType]?.contains("javascript") == true)
+            assertEquals("public, max-age=31536000, immutable", jsResponse.headers[HttpHeaders.CacheControl])
+            assertTrue(jsResponse.bodyAsText().contains("connectWebTransport"))
+
+            val workletResponse = client.get("/call/audio-worklet.js?v=${CallWebAssets.workletVersion}")
+            assertEquals(HttpStatusCode.OK, workletResponse.status)
+            assertTrue(workletResponse.headers[HttpHeaders.ContentType]?.contains("javascript") == true)
+            assertEquals("public, max-age=31536000, immutable", workletResponse.headers[HttpHeaders.CacheControl])
+            assertTrue(workletResponse.bodyAsText().contains("renkei-capture-processor"))
+
+            val unversionedJsResponse = client.get("/call/call.js")
+            assertEquals(HttpStatusCode.OK, unversionedJsResponse.status)
+            assertEquals("no-cache", unversionedJsResponse.headers[HttpHeaders.CacheControl])
 
             val createResponse =
                 client.post("/call/sessions") {

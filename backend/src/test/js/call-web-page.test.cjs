@@ -5,9 +5,10 @@ const { resolve } = require('node:path');
 const { test } = require('node:test');
 const vm = require('node:vm');
 
-const file = resolve(__dirname, '../../main/kotlin/io/sakurasou/renkei/controller/CallWebPage.kt');
-const page = readFileSync(file, 'utf8');
-const script = page.split('<script data-cfasync="false">')[1].split('</script>')[0];
+const callJsFile = resolve(__dirname, '../../main/resources/static/call/call.js');
+const workletJsFile = resolve(__dirname, '../../main/resources/static/call/audio-worklet.js');
+const script = readFileSync(callJsFile, 'utf8');
+const workletScript = readFileSync(workletJsFile, 'utf8');
 
 function fakeNode() {
   return { classList: { remove() {} }, appendChild() {}, connect() {}, disconnect() {}, gain: {} };
@@ -291,4 +292,158 @@ test('WebTransport reconnect falls back to WSS without re-redeeming when WT fail
   } finally {
     run("markEnded('test')");
   }
+});
+
+test('startWebAudio prefers AudioWorkletNode and cleans up port handler on stop', async () => {
+  const sentBinary = [];
+  const loadedModules = [];
+  let createdWorklet = null;
+  let scriptProcessorUsed = false;
+  let disconnected = 0;
+
+  class WebSocket {
+    static OPEN = 1;
+    readyState = 1;
+    bufferedAmount = 0;
+    send(payload) {
+      if (typeof payload !== 'string') sentBinary.push(new Uint8Array(payload));
+    }
+    close() { this.readyState = 3; }
+  }
+  class AudioContext {
+    sampleRate = 48000;
+    currentTime = 0;
+    audioWorklet = {
+      async addModule(url) { loadedModules.push(url); },
+    };
+    resume() {}
+    async close() {}
+    createMediaStreamSource() { return fakeNode(); }
+    createScriptProcessor() { scriptProcessorUsed = true; return fakeNode(); }
+    createGain() { return fakeNode(); }
+  }
+  class AudioWorkletNode {
+    constructor(ctx, name, opts) {
+      this.ctx = ctx;
+      this.name = name;
+      this.opts = opts;
+      this.port = { onmessage: null };
+      createdWorklet = this;
+    }
+    connect() {}
+    disconnect() { disconnected++; }
+  }
+
+  const browser = vm.createContext({
+    location: { hash: '', protocol: 'https:', host: 'example.test' },
+    WebSocket, AudioWorkletNode, TextEncoder, TextDecoder,
+    clearInterval, setInterval, clearTimeout, setTimeout,
+    document: {
+      getElementById: id => id === 'callScript'
+        ? { dataset: { workletUrl: '/call/audio-worklet.js?v=abc123' } }
+        : fakeNode(),
+      createElement: fakeNode,
+    },
+    navigator: { mediaDevices: {
+      async getUserMedia() { return { getTracks: () => [{ stop() {} }] }; },
+    } },
+    window: { addEventListener() {}, AudioContext, AudioWorkletNode },
+  });
+  const run = code => vm.runInContext(code, browser);
+  run(script);
+  try {
+    run("session = {sessionId: 's', wsToken: 't'}; connectWebSocket(); ws.onopen()");
+    run("handleControlMessage({type:'ready',state:'RINGING',codec:'pcm'})");
+    await run('acceptBtn.onclick()');
+    run("handleControlMessage({type:'state',state:'OFFHOOK'})");
+    assert.deepEqual(loadedModules, ['/call/audio-worklet.js?v=abc123']);
+    assert.equal(scriptProcessorUsed, false);
+    assert.equal(createdWorklet.name, 'renkei-capture-processor');
+
+    // 960 samples at 48kHz resamples to 320 samples at 16kHz -> 1 PCM16 frame (6 + 640 bytes).
+    createdWorklet.port.onmessage({ data: new Float32Array(960).fill(0.25) });
+    assert.equal(sentBinary.length, 1);
+    assert.equal(sentBinary[0].byteLength, 646);
+    assert.equal(sentBinary[0][0], 0x02);
+
+    run("markEnded('test')");
+    assert.equal(disconnected, 1);
+    assert.equal(createdWorklet.port.onmessage, null);
+  } finally {
+    run("markEnded('test')");
+  }
+});
+
+test('startWebAudio falls back to ScriptProcessorNode when AudioWorklet addModule fails', async () => {
+  let scriptProcessorUsed = false;
+  class WebSocket {
+    static OPEN = 1;
+    readyState = 1;
+    send() {}
+    close() { this.readyState = 3; }
+  }
+  class AudioContext {
+    sampleRate = 48000;
+    currentTime = 0;
+    audioWorklet = {
+      async addModule() { throw new Error('blocked'); },
+    };
+    resume() {}
+    async close() {}
+    createMediaStreamSource() { return fakeNode(); }
+    createScriptProcessor() { scriptProcessorUsed = true; return fakeNode(); }
+    createGain() { return fakeNode(); }
+  }
+  class AudioWorkletNode {}
+
+  const browser = vm.createContext({
+    location: { hash: '', protocol: 'https:', host: 'example.test' },
+    WebSocket, AudioWorkletNode, TextEncoder, TextDecoder,
+    clearInterval, setInterval, clearTimeout, setTimeout,
+    document: { getElementById: fakeNode, createElement: fakeNode },
+    navigator: { mediaDevices: {
+      async getUserMedia() { return { getTracks: () => [{ stop() {} }] }; },
+    } },
+    window: { addEventListener() {}, AudioContext, AudioWorkletNode },
+  });
+  const run = code => vm.runInContext(code, browser);
+  run(script);
+  try {
+    run("session = {sessionId: 's', wsToken: 't'}; connectWebSocket(); ws.onopen()");
+    run("handleControlMessage({type:'ready',state:'RINGING',codec:'pcm'})");
+    await run('acceptBtn.onclick()');
+    assert.equal(scriptProcessorUsed, true);
+  } finally {
+    run("markEnded('test')");
+  }
+});
+
+test('audio-worklet processor batches 128-sample render quanta into 960-sample frames', () => {
+  const registered = {};
+  const posted = [];
+  class AudioWorkletProcessor {
+    constructor() {
+      this.port = {
+        postMessage(data, transfer) { posted.push({ data, transfer }); },
+      };
+    }
+  }
+  const ctx = vm.createContext({
+    AudioWorkletProcessor,
+    registerProcessor(name, ctor) { registered[name] = ctor; },
+  });
+  vm.runInContext(workletScript, ctx);
+  const Processor = registered['renkei-capture-processor'];
+  assert.equal(typeof Processor, 'function');
+  const proc = new Processor();
+
+  // 15 quanta * 128 samples = 1920 samples -> exactly 2 frames of 960 samples.
+  for (let i = 0; i < 15; i++) {
+    const quantum = new Float32Array(128).fill(i / 15);
+    assert.equal(proc.process([[quantum]]), true);
+  }
+  assert.equal(posted.length, 2);
+  assert.equal(posted[0].data.length, 960);
+  assert.equal(posted[1].data.length, 960);
+  assert.equal(posted[0].transfer[0], posted[0].data.buffer);
 });

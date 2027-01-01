@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="robots" content="noindex,nofollow">
+  <link rel="icon" type="image/png" href="/assets/icon-call.png">
+  <link rel="apple-touch-icon" href="/assets/icon-call.png">
+  <link rel="stylesheet" href="/call/call.css?v=__CSS_HASH__">
+  <title>RenKei 语音通话</title>
+</head>
+<body>
+  <main>
+    <section class="panel">
+      <div id="statusBadge" class="badge">正在连接会话…</div>
+      <h1 id="callerNumber" class="caller">RenKei 来电</h1>
+      <p id="timer" class="timer">00:00</p>
+      <p id="statusDetail" class="meta">正在从服务器获取通话信息…</p>
+      <div id="metrics" class="metrics"></div>
+      <div id="errorText" class="error"></div>
+    </section>
+
+    <section class="panel">
+      <div class="controls">
+        <button id="acceptBtn" class="btn accept" disabled>接听</button>
+        <button id="endBtn" class="btn danger" disabled>忽略</button>
+        <button id="muteBtn" class="btn" disabled>静音</button>
+        <button id="keypadBtn" class="btn" disabled>拨号盘</button>
+      </div>
+      <button id="rejectBtn" class="btn danger full" hidden>拒接来电（所有设备）</button>
+      <button id="transferBtn" class="btn full" hidden>转接到其他设备</button>
+      <div id="keypad" class="keypad"></div>
+    </section>
+  </main>
+
+  <script id="callScript" data-cfasync="false" defer src="/call/call.js?v=__JS_HASH__" data-worklet-url="/call/audio-worklet.js?v=__WORKLET_HASH__"></script>
+</body>
+</html>
