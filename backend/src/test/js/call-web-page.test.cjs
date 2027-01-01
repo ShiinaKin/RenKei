@@ -535,3 +535,43 @@ test('accept disables ignore while requesting mic, enables hangup before OFFHOOK
     run("markEnded('test')");
   }
 });
+
+test('DTMF keypad displays entered digits independently without overwriting statusDetail', async () => {
+  const { run, control, frames } = openPage();
+  try {
+    run('dtmfDisplayEl.hidden = true');
+    await run('acceptBtn.onclick()');
+    // Ignored before OFFHOOK.
+    run("sendDtmf('1')");
+    assert.equal(run('dtmfInput'), '');
+    assert.equal(frames.filter(f => f.type === 'dtmf').length, 0);
+
+    control({ type: 'state', state: 'OFFHOOK', audioMode: 'TELEPHONY_DIRECT', detail: 'RX: VOICE_DOWNLINK' });
+    const statusBefore = run('statusDetail.textContent');
+
+    // Opening keypad reveals independent DTMF display bar.
+    run('keypadBtn.onclick()');
+    assert.equal(run('keypadOpen'), true);
+    assert.equal(run('dtmfDisplayEl.hidden'), false);
+    assert.equal(run('dtmfDigitsEl.textContent'), '');
+
+    run("sendDtmf('1'); sendDtmf('0'); sendDtmf('*'); sendDtmf('#')");
+    assert.deepEqual(
+      frames.filter(f => f.type === 'dtmf').map(f => f.digit),
+      ['1', '0', '*', '#'],
+    );
+    assert.equal(run('dtmfDigitsEl.textContent'), '10*#');
+    assert.equal(run('statusDetail.textContent'), statusBefore);
+
+    // Collapsing keypad retains non-empty readout bar until call ends.
+    run('keypadBtn.onclick()');
+    assert.equal(run('keypadOpen'), false);
+    assert.equal(run('dtmfDisplayEl.hidden'), false);
+    assert.equal(run('dtmfDigitsEl.textContent'), '10*#');
+
+    run("markEnded('remote_hangup')");
+    assert.equal(run('dtmfDisplayEl.hidden'), true);
+  } finally {
+    run("markEnded('test')");
+  }
+});

@@ -24,6 +24,9 @@
     </section>
 
     <section id="controlsPanel" class="panel controls-panel">
+      <div id="dtmfDisplay" class="dtmf-display" aria-live="polite" hidden>
+        <div class="dtmf-track"><span id="dtmfDigits" class="dtmf-digits"></span></div>
+      </div>
       <div class="controls">
         <button id="acceptBtn" class="btn accept" disabled>接听</button>
         <button id="endBtn" class="btn danger" disabled>忽略</button>

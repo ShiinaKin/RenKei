@@ -12,6 +12,8 @@ const endBtn = document.getElementById('endBtn');
 const muteBtn = document.getElementById('muteBtn');
 const keypadBtn = document.getElementById('keypadBtn');
 const keypadEl = document.getElementById('keypad');
+const dtmfDisplayEl = document.getElementById('dtmfDisplay');
+const dtmfDigitsEl = document.getElementById('dtmfDigits');
 const controlsPanel = document.getElementById('controlsPanel');
 const callScriptEl = document.getElementById('callScript');
 
@@ -72,6 +74,8 @@ let takingOver = false;
 let isMuted = false;
 let audioConfirmed = false;
 let isEnded = false;
+let keypadOpen = false;
+let dtmfInput = '';
 let nextPlayTime = 0;
 let droppedRxFrames = 0;
 let txSeq = 0;
@@ -238,13 +242,20 @@ function clearResumeTimer() {
   resumeTimer = null;
 }
 
+function updateDtmfDisplay() {
+  if (dtmfDigitsEl) dtmfDigitsEl.textContent = dtmfInput;
+  if (dtmfDisplayEl) dtmfDisplayEl.hidden = isEnded || (!keypadOpen && dtmfInput.length === 0);
+}
+
 function closeKeypad() {
+  keypadOpen = false;
   keypadEl.classList.remove('open');
   if (keypadBtn.classList && keypadBtn.classList.remove) keypadBtn.classList.remove('toggled');
   keypadBtn.textContent = '拨号盘';
   if (controlsPanel && controlsPanel.classList && controlsPanel.classList.remove) {
     controlsPanel.classList.remove('keypad-mode');
   }
+  updateDtmfDisplay();
 }
 
 function transportLost() {
@@ -586,8 +597,10 @@ async function startWebAudio() {
 }
 
 function sendDtmf(digit) {
+  if (!audioConfirmed || isEnded) return;
   sendControl({ type: 'dtmf', digit });
-  statusDetail.textContent = '已发送按键音：' + digit;
+  dtmfInput = (dtmfInput + digit).slice(-128);
+  updateDtmfDisplay();
 }
 
 function handleControlMessage(msg) {
@@ -918,12 +931,14 @@ muteBtn.onclick = () => {
 };
 
 keypadBtn.onclick = () => {
-  const isOpen = keypadEl.classList.toggle('open');
-  keypadBtn.classList.toggle('toggled', isOpen);
-  keypadBtn.textContent = isOpen ? '收起' : '拨号盘';
+  keypadOpen = !keypadOpen;
+  if (keypadEl.classList && keypadEl.classList.toggle) keypadEl.classList.toggle('open', keypadOpen);
+  if (keypadBtn.classList && keypadBtn.classList.toggle) keypadBtn.classList.toggle('toggled', keypadOpen);
+  keypadBtn.textContent = keypadOpen ? '收起' : '拨号盘';
   if (controlsPanel && controlsPanel.classList && controlsPanel.classList.toggle) {
-    controlsPanel.classList.toggle('keypad-mode', isOpen);
+    controlsPanel.classList.toggle('keypad-mode', keypadOpen);
   }
+  updateDtmfDisplay();
 };
 
 // Navigation is not consent to reject or hang up a cellular call.

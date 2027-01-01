@@ -200,6 +200,48 @@ main {
   border-radius: 14px;
 }
 
+.dtmf-display {
+  display: flex;
+  align-items: center;
+  height: 38px;
+  padding: 0 14px;
+  border-radius: 13px;
+  background: rgba(11, 16, 32, 0.56);
+  border: 1px solid rgba(148, 163, 184, 0.14);
+}
+
+.dtmf-track {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 14px, #000 100%);
+  mask-image: linear-gradient(to right, transparent 0, #000 14px, #000 100%);
+}
+
+.dtmf-digits {
+  display: block;
+  flex-shrink: 0;
+  white-space: nowrap;
+  font-size: 21px;
+  font-weight: 600;
+  letter-spacing: 2px;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--text);
+}
+
+.dtmf-digits:empty::before {
+  content: '按键输入';
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+  letter-spacing: 0.4px;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif;
+}
+
 .keypad {
   display: none;
   grid-template-columns: repeat(3, 1fr);
@@ -213,7 +255,7 @@ main {
 .key {
   border: 0;
   border-radius: 13px;
-  padding: 11px 0;
+  padding: 10px 0;
   font-size: 19px;
   font-weight: 600;
   background: var(--surface);
@@ -226,6 +268,15 @@ main {
 }
 
 /* Native call-style compact dock when DTMF keypad is open so everything stays inside 100dvh */
+.controls-panel.keypad-mode {
+  padding: 14px;
+  gap: 8px;
+}
+
+.controls-panel.keypad-mode .dtmf-display {
+  order: 0;
+}
+
 .controls-panel.keypad-mode .keypad {
   order: 1;
 }
