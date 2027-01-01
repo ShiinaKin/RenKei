@@ -16,12 +16,14 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import javax.inject.Inject
 import kotlin.concurrent.thread
 
 data class StartedAudioBridge(
     val effectiveMode: CallAudioMode,
     val rxSourceName: String,
+    val activeCodec: WireAudioCodec,
 )
 
 class CallAudioBridge
@@ -34,13 +36,17 @@ constructor(
         get() = context.getSystemService(AudioManager::class.java)
 
     private val running = AtomicBoolean(false)
-    private val txQueue = ArrayBlockingQueue<ByteArray>(TX_QUEUE_CAPACITY)
+    private val txQueue = ArrayBlockingQueue<TxAudioItem>(TX_QUEUE_CAPACITY)
+    private val rxSequence = AtomicInteger(0)
+    private val txSequenceFilter = AudioSequenceFilter()
 
     @Volatile
     private var activeMode: CallAudioMode = CallAudioMode.SPEAKERPHONE
 
     private var audioRecord: AudioRecord? = null
     private var audioTrack: AudioTrack? = null
+    private var opusEncoder: OpusFrameEncoder? = null
+    private var opusDecoder: OpusFrameDecoder? = null
     private var echoCanceler: AcousticEchoCanceler? = null
     private var noiseSuppressor: NoiseSuppressor? = null
     private var rxThread: Thread? = null
@@ -50,7 +56,8 @@ constructor(
     fun start(
         preferredMode: CallAudioMode,
         isCellularCall: Boolean,
-        onRxPcm: (ByteArray) -> Unit,
+        preferredCodec: WireAudioCodec = WireAudioCodec.OPUS,
+        onRxPacket: (ByteArray) -> Unit,
     ): StartedAudioBridge {
         stop()
         val capabilities = capabilityInspector.inspect()
@@ -61,41 +68,54 @@ constructor(
                 CallAudioMode.SPEAKERPHONE
             }
 
+        val deviceFactory = CallAudioDeviceFactory(capabilityInspector, audioManager)
         val txSetup =
             if (desiredMode == CallAudioMode.TELEPHONY_DIRECT && isCellularCall) {
-                tryCreateTelephonyDirectTrack() ?: createSpeakerphoneTrack(isCellularCall = true)
+                deviceFactory.tryCreateTelephonyDirectTrack()
+                    ?: deviceFactory.createSpeakerphoneTrack(isCellularCall = true)
             } else {
-                createSpeakerphoneTrack(isCellularCall)
+                deviceFactory.createSpeakerphoneTrack(isCellularCall)
             }
-        val rxSetup = createAudioRecord(capabilities, isCellularCall)
+        val rxSetup = deviceFactory.createAudioRecord(capabilities, isCellularCall)
+        val actualCodec = initializeOpusCodecs(preferredCodec)
+
         audioTrack = txSetup.track
         audioRecord = rxSetup.record
+        echoCanceler = rxSetup.echoCanceler
+        noiseSuppressor = rxSetup.noiseSuppressor
+        changedSpeakerRouting = txSetup.changedSpeakerRouting
         activeMode = txSetup.actualMode
+        rxSequence.set(0)
+        txSequenceFilter.reset()
         running.set(true)
         txQueue.clear()
 
         txSetup.track.play()
         rxSetup.record.startRecording()
-        rxThread = startRxLoop(rxSetup.record, onRxPcm)
+        rxThread = startRxLoop(rxSetup.record, actualCodec, onRxPacket)
         txThread = startTxLoop(txSetup.track, txSetup.actualMode)
 
         return StartedAudioBridge(
             effectiveMode = txSetup.actualMode,
             rxSourceName = rxSetup.sourceName,
+            activeCodec = actualCodec,
         )
     }
 
-    fun enqueueTxPcm(pcm16kMono: ByteArray) {
-        if (!running.get() || pcm16kMono.isEmpty()) return
-        if (!txQueue.offer(pcm16kMono)) {
-            txQueue.poll()
-            txQueue.offer(pcm16kMono)
+    fun enqueueTxPacket(rawPacket: ByteArray) {
+        if (running.get() && rawPacket.isNotEmpty()) {
+            val decoded = CallAudioPacket.decode(rawPacket)
+            if (decoded != null && txSequenceFilter.accept(decoded.sequence)) {
+                enqueueTxItem(TxAudioItem.Encoded(decoded))
+            }
         }
     }
 
     fun injectDtmf(digit: Char) {
-        val pcm = PcmAudioUtils.generateDtmfPcm16k(digit)
-        PcmAudioUtils.splitPcmFrames(pcm).forEach(::enqueueTxPcm)
+        val pcm16k = PcmAudioUtils.generateDtmfPcm16k(digit)
+        PcmAudioUtils.splitPcmFrames(pcm16k).forEach { frame ->
+            enqueueTxItem(TxAudioItem.RawPcm16k(frame))
+        }
     }
 
     fun stop() {
@@ -114,7 +134,35 @@ constructor(
         }
     }
 
+    private fun enqueueTxItem(item: TxAudioItem) {
+        if (!txQueue.offer(item)) {
+            txQueue.poll()
+            txQueue.offer(item)
+        }
+    }
+
+    private fun initializeOpusCodecs(preferredCodec: WireAudioCodec): WireAudioCodec {
+        if (preferredCodec != WireAudioCodec.OPUS) return WireAudioCodec.PCM16
+        return runCatching {
+            val encoder = OpusFrameEncoder()
+            val decoder = OpusFrameDecoder()
+            opusEncoder = encoder
+            opusDecoder = decoder
+            WireAudioCodec.OPUS
+        }.onFailure { error ->
+            Log.w(TAG, "MediaCodec Opus init failed, falling back to PCM16", error)
+            opusEncoder?.release()
+            opusDecoder?.release()
+            opusEncoder = null
+            opusDecoder = null
+        }.getOrDefault(WireAudioCodec.PCM16)
+    }
+
     private fun releaseAudioObjects() {
+        opusEncoder?.release()
+        opusEncoder = null
+        opusDecoder?.release()
+        opusDecoder = null
         echoCanceler?.release()
         echoCanceler = null
         noiseSuppressor?.release()
@@ -141,8 +189,60 @@ constructor(
         audioTrack = null
     }
 
+    private fun startRxLoop(
+        record: AudioRecord,
+        codec: WireAudioCodec,
+        onRxPacket: (ByteArray) -> Unit,
+    ): Thread =
+        thread(start = true, name = "RenKei-CallRx") {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+            val buffer = ByteArray(PcmAudioUtils.FRAME_BYTES_16K)
+            while (running.get() && !Thread.currentThread().isInterrupted) {
+                val bytesRead = record.read(buffer, 0, buffer.size, AudioRecord.READ_BLOCKING)
+                if (bytesRead > 0) {
+                    val frame = if (bytesRead == buffer.size) buffer.copyOf() else buffer.copyOf(bytesRead)
+                    emitRxPackets(frame, codec, opusEncoder, rxSequence, onRxPacket)
+                } else if (bytesRead < 0) {
+                    Log.w(TAG, "AudioRecord read error: $bytesRead")
+                    break
+                }
+            }
+        }
+
+    private fun startTxLoop(
+        track: AudioTrack,
+        mode: CallAudioMode,
+    ): Thread =
+        thread(start = true, name = "RenKei-CallTx") {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+            var active = true
+            while (active && running.get() && !Thread.currentThread().isInterrupted) {
+                val item =
+                    try {
+                        txQueue.poll(TX_POLL_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)
+                    } catch (_: InterruptedException) {
+                        active = false
+                        null
+                    }
+                if (item != null) {
+                    writeTxItem(track, mode, item, opusDecoder)
+                }
+            }
+        }
+
+    private companion object {
+        const val TAG = "CallAudioBridge"
+        const val TX_QUEUE_CAPACITY = 10
+        const val TX_POLL_TIMEOUT_MILLIS = 100L
+    }
+}
+
+private class CallAudioDeviceFactory(
+    private val capabilityInspector: CallAudioCapabilityInspector,
+    private val audioManager: AudioManager,
+) {
     @SuppressLint("MissingPermission")
-    private fun createAudioRecord(
+    fun createAudioRecord(
         capabilities: CallAudioCapabilities,
         isCellularCall: Boolean,
     ): RxTrackSetup {
@@ -184,10 +284,18 @@ constructor(
                             .build()
                     }.getOrNull()
                 if (candidate != null && candidate.state == AudioRecord.STATE_INITIALIZED) {
-                    if (source == MediaRecorder.AudioSource.VOICE_COMMUNICATION) {
-                        attachAcousticEffects(candidate.audioSessionId)
-                    }
-                    RxTrackSetup(candidate, name)
+                    val effects =
+                        if (source == MediaRecorder.AudioSource.VOICE_COMMUNICATION) {
+                            attachAcousticEffects(candidate.audioSessionId)
+                        } else {
+                            null to null
+                        }
+                    RxTrackSetup(
+                        record = candidate,
+                        sourceName = name,
+                        echoCanceler = effects.first,
+                        noiseSuppressor = effects.second,
+                    )
                 } else {
                     candidate?.release()
                     null
@@ -196,22 +304,27 @@ constructor(
         return checkNotNull(initialized) { "无法初始化 AudioRecord，请检查麦克风或通话音频权限" }
     }
 
-    private fun attachAcousticEffects(audioSessionId: Int) {
-        if (AcousticEchoCanceler.isAvailable()) {
-            echoCanceler =
+    private fun attachAcousticEffects(audioSessionId: Int): Pair<AcousticEchoCanceler?, NoiseSuppressor?> {
+        val echo =
+            if (AcousticEchoCanceler.isAvailable()) {
                 runCatching {
                     AcousticEchoCanceler.create(audioSessionId)?.apply { enabled = true }
                 }.getOrNull()
-        }
-        if (NoiseSuppressor.isAvailable()) {
-            noiseSuppressor =
+            } else {
+                null
+            }
+        val noise =
+            if (NoiseSuppressor.isAvailable()) {
                 runCatching {
                     NoiseSuppressor.create(audioSessionId)?.apply { enabled = true }
                 }.getOrNull()
-        }
+            } else {
+                null
+            }
+        return echo to noise
     }
 
-    private fun tryCreateTelephonyDirectTrack(): TxTrackSetup? {
+    fun tryCreateTelephonyDirectTrack(): TxTrackSetup? {
         val telephonyDevice = capabilityInspector.findTelephonyOutputDevice() ?: return null
         val minBuffer =
             AudioTrack.getMinBufferSize(
@@ -251,23 +364,23 @@ constructor(
         }
     }
 
-    private fun createSpeakerphoneTrack(isCellularCall: Boolean): TxTrackSetup {
+    fun createSpeakerphoneTrack(isCellularCall: Boolean): TxTrackSetup {
+        var changedSpeakerRouting = false
         if (isCellularCall) {
             capabilityInspector.findSpeakerOutputDevice()?.let { speaker ->
-                val applied =
+                changedSpeakerRouting =
                     runCatching { audioManager.setCommunicationDevice(speaker) }
-                        .onFailure { Log.w(TAG, "Unable to enable speakerphone routing", it) }
+                        .onFailure { Log.w(BRIDGE_HELPER_TAG, "Unable to enable speakerphone routing", it) }
                         .getOrDefault(false)
-                changedSpeakerRouting = applied
             }
         }
         val minBuffer =
             AudioTrack.getMinBufferSize(
-                PcmAudioUtils.WIRE_SAMPLE_RATE,
+                PcmAudioUtils.TELEPHONY_TX_SAMPLE_RATE,
                 AudioFormat.CHANNEL_OUT_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,
             )
-        val bufferSize = maxOf(minBuffer, PcmAudioUtils.FRAME_BYTES_16K * PLAYBACK_BUFFER_MULTIPLIER)
+        val bufferSize = maxOf(minBuffer, PLAYBACK_48K_MIN_BUFFER_BYTES)
         val track =
             AudioTrack.Builder()
                 .setAudioAttributes(
@@ -277,7 +390,7 @@ constructor(
                         .build(),
                 ).setAudioFormat(
                     AudioFormat.Builder()
-                        .setSampleRate(PcmAudioUtils.WIRE_SAMPLE_RATE)
+                        .setSampleRate(PcmAudioUtils.TELEPHONY_TX_SAMPLE_RATE)
                         .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                         .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                         .build(),
@@ -285,70 +398,101 @@ constructor(
                 .setBufferSizeInBytes(bufferSize)
                 .build()
         check(track.state == AudioTrack.STATE_INITIALIZED) { "无法初始化 AudioTrack 播放通道" }
-        return TxTrackSetup(track = track, actualMode = CallAudioMode.SPEAKERPHONE)
+        return TxTrackSetup(
+            track = track,
+            actualMode = CallAudioMode.SPEAKERPHONE,
+            changedSpeakerRouting = changedSpeakerRouting,
+        )
     }
-
-    private fun startRxLoop(
-        record: AudioRecord,
-        onRxPcm: (ByteArray) -> Unit,
-    ): Thread =
-        thread(start = true, name = "RenKei-CallRx") {
-            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-            val buffer = ByteArray(PcmAudioUtils.FRAME_BYTES_16K)
-            while (running.get() && !Thread.currentThread().isInterrupted) {
-                val bytesRead = record.read(buffer, 0, buffer.size, AudioRecord.READ_BLOCKING)
-                if (bytesRead > 0) {
-                    onRxPcm(if (bytesRead == buffer.size) buffer.copyOf() else buffer.copyOf(bytesRead))
-                } else if (bytesRead < 0) {
-                    Log.w(TAG, "AudioRecord read error: $bytesRead")
-                    break
-                }
-            }
-        }
-
-    private fun startTxLoop(
-        track: AudioTrack,
-        mode: CallAudioMode,
-    ): Thread =
-        thread(start = true, name = "RenKei-CallTx") {
-            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-            var active = true
-            while (active && running.get() && !Thread.currentThread().isInterrupted) {
-                val frame =
-                    try {
-                        txQueue.poll(TX_POLL_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)
-                    } catch (_: InterruptedException) {
-                        active = false
-                        null
-                    }
-                if (frame != null) {
-                    val outputBytes =
-                        if (mode == CallAudioMode.TELEPHONY_DIRECT) {
-                            PcmAudioUtils.upsample16kMonoTo48kStereo(frame)
-                        } else {
-                            frame
-                        }
-                    track.write(outputBytes, 0, outputBytes.size, AudioTrack.WRITE_BLOCKING)
-                }
-            }
-        }
 
     private companion object {
-        const val TAG = "CallAudioBridge"
-        const val TX_QUEUE_CAPACITY = 10
-        const val TX_POLL_TIMEOUT_MILLIS = 100L
         const val RECORD_BUFFER_MULTIPLIER = 4
-        const val PLAYBACK_BUFFER_MULTIPLIER = 4
+        const val PLAYBACK_48K_MIN_BUFFER_BYTES = 7_680
         const val TELEPHONY_MIN_BUFFER_BYTES = 15_360
     }
+}
+
+private fun emitRxPackets(
+    pcm16kFrame: ByteArray,
+    codec: WireAudioCodec,
+    opusEncoder: OpusFrameEncoder?,
+    rxSequence: AtomicInteger,
+    onRxPacket: (ByteArray) -> Unit,
+) {
+    if (codec == WireAudioCodec.OPUS && opusEncoder != null) {
+        val opusFrames =
+            runCatching { opusEncoder.encode(pcm16kFrame) }
+                .onFailure { Log.w(BRIDGE_HELPER_TAG, "Opus encode frame failed", it) }
+                .getOrDefault(emptyList())
+        opusFrames.forEach { opusPayload ->
+            onRxPacket(CallAudioPacket.encode(WireAudioCodec.OPUS, rxSequence.getAndIncrement(), opusPayload))
+        }
+    } else {
+        onRxPacket(CallAudioPacket.encode(WireAudioCodec.PCM16, rxSequence.getAndIncrement(), pcm16kFrame))
+    }
+}
+
+private fun writeTxItem(
+    track: AudioTrack,
+    mode: CallAudioMode,
+    item: TxAudioItem,
+    opusDecoder: OpusFrameDecoder?,
+) {
+    val pcm48kMonoChunks: List<ByteArray> =
+        when (item) {
+            is TxAudioItem.RawPcm16k -> listOf(PcmAudioUtils.upsample16kMonoTo48kMono(item.pcm16k))
+            is TxAudioItem.Encoded -> decodeIncomingPacket(item.packet, opusDecoder)
+        }
+    pcm48kMonoChunks.forEach { mono48k ->
+        val outputBytes =
+            if (mode == CallAudioMode.TELEPHONY_DIRECT) {
+                PcmAudioUtils.monoToStereoPcm16(mono48k)
+            } else {
+                mono48k
+            }
+        track.write(outputBytes, 0, outputBytes.size, AudioTrack.WRITE_BLOCKING)
+    }
+}
+
+private fun decodeIncomingPacket(
+    packet: DecodedAudioPacket,
+    opusDecoder: OpusFrameDecoder?,
+): List<ByteArray> =
+    when (packet.codec) {
+        WireAudioCodec.OPUS -> {
+            if (opusDecoder == null) {
+                emptyList()
+            } else {
+                runCatching { opusDecoder.decode(packet.payload) }
+                    .onFailure { Log.w(BRIDGE_HELPER_TAG, "Opus decode packet failed", it) }
+                    .getOrDefault(emptyList())
+            }
+        }
+
+        WireAudioCodec.PCM16 -> listOf(PcmAudioUtils.upsample16kMonoTo48kMono(packet.payload))
+    }
+
+private const val BRIDGE_HELPER_TAG = "CallAudioBridge"
+
+private sealed interface TxAudioItem {
+    data class Encoded(
+        val packet: DecodedAudioPacket,
+    ) : TxAudioItem
+
+    data class RawPcm16k(
+        val pcm16k: ByteArray,
+    ) : TxAudioItem
 }
 
 private data class RxTrackSetup(
     val record: AudioRecord,
     val sourceName: String,
+    val echoCanceler: AcousticEchoCanceler?,
+    val noiseSuppressor: NoiseSuppressor?,
 )
 
 private data class TxTrackSetup(
     val track: AudioTrack,
     val actualMode: CallAudioMode,
+    val changedSpeakerRouting: Boolean = false,
 )

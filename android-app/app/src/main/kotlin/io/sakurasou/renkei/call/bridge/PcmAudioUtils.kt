@@ -59,6 +59,43 @@ object PcmAudioUtils {
         return output
     }
 
+    fun upsample16kMonoTo48kMono(pcm16kMono: ByteArray): ByteArray {
+        val sampleCount = pcm16kMono.size / BYTES_PER_SAMPLE
+        if (sampleCount == 0) return ByteArray(0)
+
+        val output = ByteArray(sampleCount * UPSAMPLE_FACTOR * BYTES_PER_SAMPLE)
+        var outIndex = 0
+        for (i in 0 until sampleCount) {
+            val s0 = readSampleLE(pcm16kMono, i)
+            val s1 = if (i + 1 < sampleCount) readSampleLE(pcm16kMono, i + 1) else s0
+            for (step in 0 until UPSAMPLE_FACTOR) {
+                val interpolated = (s0 * (UPSAMPLE_FACTOR - step) + s1 * step) / UPSAMPLE_FACTOR
+                val clamped = interpolated.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                output[outIndex++] = (clamped and BYTE_MASK).toByte()
+                output[outIndex++] = ((clamped shr BYTE_SHIFT) and BYTE_MASK).toByte()
+            }
+        }
+        return output
+    }
+
+    fun monoToStereoPcm16(pcmMono: ByteArray): ByteArray {
+        val sampleCount = pcmMono.size / BYTES_PER_SAMPLE
+        if (sampleCount == 0) return ByteArray(0)
+
+        val output = ByteArray(sampleCount * STEREO_CHANNELS * BYTES_PER_SAMPLE)
+        var outIndex = 0
+        for (i in 0 until sampleCount) {
+            val low = pcmMono[i * BYTES_PER_SAMPLE]
+            val high = pcmMono[i * BYTES_PER_SAMPLE + 1]
+            output[outIndex] = low
+            output[outIndex + 1] = high
+            output[outIndex + RIGHT_LOW_OFFSET] = low
+            output[outIndex + RIGHT_HIGH_OFFSET] = high
+            outIndex += STEREO_CHANNELS * BYTES_PER_SAMPLE
+        }
+        return output
+    }
+
     fun generateDtmfPcm16k(
         digit: Char,
         durationMillis: Int = DTMF_DEFAULT_DURATION_MILLIS,

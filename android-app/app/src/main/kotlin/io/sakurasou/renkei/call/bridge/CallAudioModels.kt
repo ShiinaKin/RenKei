@@ -47,6 +47,8 @@ data class CallBridgeSnapshot(
     val callerNumber: String = "",
     val sessionId: String? = null,
     val activeAudioMode: CallAudioMode? = null,
+    val transportName: String? = null,
+    val activeCodec: String? = null,
     val webPeerConnected: Boolean = false,
     val rxFrames: Long = 0,
     val txFrames: Long = 0,

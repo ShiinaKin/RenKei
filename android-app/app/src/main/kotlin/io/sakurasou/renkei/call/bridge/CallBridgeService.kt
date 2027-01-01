@@ -23,11 +23,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import okhttp3.Response
-import okhttp3.WebSocket
-import okhttp3.WebSocketListener
-import okio.ByteString
-import okio.ByteString.Companion.toByteString
 
 @AndroidEntryPoint
 class CallBridgeService : Service() {
@@ -56,13 +51,16 @@ class CallBridgeService : Service() {
     private val stopping = AtomicBoolean(false)
 
     @Volatile
-    private var webSocket: WebSocket? = null
+    private var transport: CallTransport? = null
 
     @Volatile
     private var currentSessionId: String? = null
 
     @Volatile
     private var currentSettings: AppSettings? = null
+
+    @Volatile
+    private var preferredCodec: WireAudioCodec = WireAudioCodec.OPUS
 
     @Volatile
     private var isTestSession: Boolean = false
@@ -98,8 +96,8 @@ class CallBridgeService : Service() {
     override fun onDestroy() {
         callStateMonitor.stop()
         audioBridge.stop()
-        webSocket?.close(WS_NORMAL_CLOSURE, "destroyed")
-        webSocket = null
+        transport?.close("destroyed")
+        transport = null
         serviceScope.cancel()
         if (_snapshot.value.phase != CallBridgePhase.ERROR) {
             _snapshot.value = CallBridgeSnapshot()
@@ -115,6 +113,7 @@ class CallBridgeService : Service() {
         audioStarted.set(false)
         isTestSession = testMode
         sawCellularActivity = false
+        preferredCodec = WireAudioCodec.OPUS
         val notification = CallBridgeNotificationFactory.createNotification(this, callerNumber, ACTION_STOP)
         startForeground(
             CallBridgeNotificationFactory.NOTIFICATION_ID,
@@ -140,8 +139,15 @@ class CallBridgeService : Service() {
                     }
                 val created = signalingClient.createSession(settings, callerNumber, mode)
                 currentSessionId = created.sessionId
+                preferredCodec = WireAudioCodec.fromWireName(created.codec)
                 _snapshot.update { it.toRinging(created, mode) }
-                webSocket = signalingClient.openWebSocket(settings, created.sessionId, createSocketListener(settings))
+                transport =
+                    signalingClient.openTransport(
+                        settings = settings,
+                        sessionId = created.sessionId,
+                        quicUrl = created.quicUrl,
+                        listener = createTransportListener(settings),
+                    )
             }.onFailure { error ->
                 if (error is CancellationException) throw error
                 Log.e(TAG, "Unable to start call bridge session", error)
@@ -174,63 +180,49 @@ class CallBridgeService : Service() {
         }
     }
 
-    private fun createSocketListener(settings: AppSettings): WebSocketListener =
-        object : WebSocketListener() {
-            override fun onOpen(
-                webSocket: WebSocket,
-                response: Response,
-            ) {
+    private fun createTransportListener(settings: AppSettings): CallTransportListener =
+        object : CallTransportListener {
+            override fun onOpen(transport: CallTransport) {
+                this@CallBridgeService.transport = transport
                 val mode = _snapshot.value.activeAudioMode ?: settings.callAudioMode
-                sendControl(
+                _snapshot.update { it.copy(transportName = transport.transportName) }
+                transport.sendControl(
                     CallControlMessage(
                         type = "state",
                         state = "RINGING",
                         audioMode = mode.name,
+                        codec = preferredCodec.wireName,
+                        transport = transport.transportName,
                         detail = if (isTestSession) "测试会话就绪，点击接听测试双向语音" else "手机响铃中",
                     ),
                 )
             }
 
-            override fun onMessage(
-                webSocket: WebSocket,
-                text: String,
-            ) {
-                signalingClient.decodeControl(text)?.let(::handleIncomingControl)
+            override fun onControlMessage(message: CallControlMessage) {
+                handleIncomingControl(message)
             }
 
-            override fun onMessage(
-                webSocket: WebSocket,
-                bytes: ByteString,
-            ) {
-                audioBridge.enqueueTxPcm(bytes.toByteArray())
+            override fun onAudioPacket(packet: ByteArray) {
+                audioBridge.enqueueTxPacket(packet)
                 _snapshot.update { current -> current.copy(txFrames = current.txFrames + 1) }
             }
 
-            override fun onClosing(
-                webSocket: WebSocket,
-                code: Int,
-                reason: String,
-            ) {
-                val closeReason = reason.ifBlank { "ws_closed" }
+            override fun onClosing(reason: String) {
                 serviceScope.launch {
-                    shutdownSession(endCellularCall = false, reason = closeReason)
+                    shutdownSession(endCellularCall = false, reason = reason)
                 }
             }
 
-            override fun onFailure(
-                webSocket: WebSocket,
-                t: Throwable,
-                response: Response?,
-            ) {
-                Log.e(TAG, "Call WebSocket failed", t)
+            override fun onFailure(error: Throwable) {
+                Log.e(TAG, "Call transport failed", error)
                 if (!stopping.get()) {
                     _snapshot.update { current ->
                         current.copy(
                             phase = CallBridgePhase.ERROR,
-                            statusMessage = "语音连接中断：${t.message ?: "网络异常"}",
+                            statusMessage = "语音连接中断：${error.message ?: "网络异常"}",
                         )
                     }
-                    serviceScope.launch { shutdownSession(endCellularCall = false, reason = "ws_failed") }
+                    serviceScope.launch { shutdownSession(endCellularCall = false, reason = "transport_failed") }
                 }
             }
         }
@@ -248,6 +240,7 @@ class CallBridgeService : Service() {
             }
             "accept" ->
                 serviceScope.launch {
+                    message.codec?.let { preferredCodec = WireAudioCodec.fromWireName(it) }
                     if (!isTestSession && !callControlExecutor.acceptCall()) {
                         sendControl(
                             CallControlMessage(
@@ -278,9 +271,10 @@ class CallBridgeService : Service() {
                 audioBridge.start(
                     preferredMode = preferredMode,
                     isCellularCall = !isTestSession,
-                ) { pcmFrame ->
-                    val socket = webSocket ?: return@start
-                    if (socket.queueSize() < MAX_WS_QUEUE_BYTES && socket.send(pcmFrame.toByteString())) {
+                    preferredCodec = preferredCodec,
+                ) { audioPacket ->
+                    val activeTransport = transport ?: return@start
+                    if (activeTransport.sendAudio(audioPacket)) {
                         _snapshot.update { current -> current.copy(rxFrames = current.rxFrames + 1) }
                     }
                 }
@@ -288,6 +282,7 @@ class CallBridgeService : Service() {
                 current.copy(
                     phase = CallBridgePhase.ACTIVE,
                     activeAudioMode = started.effectiveMode,
+                    activeCodec = started.activeCodec.wireName,
                     statusMessage = "通话桥接中（RX: ${started.rxSourceName}）",
                 )
             }
@@ -296,6 +291,8 @@ class CallBridgeService : Service() {
                     type = "state",
                     state = "OFFHOOK",
                     audioMode = started.effectiveMode.name,
+                    codec = started.activeCodec.wireName,
+                    transport = transport?.transportName,
                     detail = "RX: ${started.rxSourceName}",
                 ),
             )
@@ -320,8 +317,8 @@ class CallBridgeService : Service() {
                 .onFailure { Log.w(TAG, "Failed to end cellular call", it) }
         }
         sendControl(CallControlMessage(type = "ended", reason = reason))
-        webSocket?.close(WS_NORMAL_CLOSURE, reason.take(MAX_CLOSE_REASON_LENGTH))
-        webSocket = null
+        transport?.close(reason)
+        transport = null
 
         val sessionId = currentSessionId
         val settings = currentSettings
@@ -335,7 +332,7 @@ class CallBridgeService : Service() {
     }
 
     private fun sendControl(message: CallControlMessage) {
-        val sent = webSocket?.send(signalingClient.encodeControl(message)) ?: false
+        val sent = transport?.sendControl(message) ?: false
         if (!sent) {
             Log.d(TAG, "Control message not queued: ${message.type}")
         }
@@ -347,9 +344,6 @@ class CallBridgeService : Service() {
         private const val ACTION_START_TEST = "io.sakurasou.renkei.START_TEST_CALL_BRIDGE"
         private const val ACTION_STOP = "io.sakurasou.renkei.STOP_CALL_BRIDGE"
         private const val EXTRA_CALLER_NUMBER = "caller_number"
-        private const val WS_NORMAL_CLOSURE = 1000
-        private const val MAX_WS_QUEUE_BYTES = 16_384L
-        private const val MAX_CLOSE_REASON_LENGTH = 64
 
         private val _snapshot = MutableStateFlow(CallBridgeSnapshot())
         val snapshot: StateFlow<CallBridgeSnapshot> = _snapshot.asStateFlow()
@@ -391,6 +385,7 @@ private fun CallBridgeSnapshot.toRinging(
         phase = CallBridgePhase.RINGING,
         sessionId = created.sessionId,
         activeAudioMode = mode,
+        activeCodec = created.codec,
         statusMessage =
             if (created.notifiedSubscribers > 0) {
                 "已推送 Bark 来电提醒，等待网页端接听…"

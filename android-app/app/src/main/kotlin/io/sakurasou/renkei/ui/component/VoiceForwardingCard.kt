@@ -40,7 +40,7 @@ fun VoiceForwardingCard(
     val selectedIndex = AUDIO_MODES.indexOf(state.audioMode).coerceAtLeast(0)
     Card(modifier = modifier.fillMaxWidth()) {
         SwitchPreference(
-            title = "来电语音转发 (WSS)",
+            title = "来电语音转发 (QUIC / WSS)",
             summary = state.headerSummary(),
             checked = state.enabled,
             onCheckedChange = onToggle,
@@ -101,8 +101,10 @@ private fun ActiveCallBridgeSummary(
             )
         }
         if (snapshot.phase == CallBridgePhase.ACTIVE) {
+            val transportLabel = if (snapshot.transportName == "quic") "QUIC" else "WSS"
+            val codecLabel = if (snapshot.activeCodec == "pcm") "PCM 16k" else "Opus"
             Text(
-                text = "音频帧 RX: ${snapshot.rxFrames} · TX: ${snapshot.txFrames}",
+                text = "$transportLabel · $codecLabel · RX: ${snapshot.rxFrames} · TX: ${snapshot.txFrames}",
                 style = MiuixTheme.textStyles.footnote1,
                 color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
             )
@@ -120,9 +122,9 @@ private fun ActiveCallBridgeSummary(
 
 private fun VoiceForwardingUiState.headerSummary(): String =
     when {
-        bridgeSnapshot.phase == CallBridgePhase.ACTIVE -> "通话桥接进行中 · 16kHz PCM 双向透传"
+        bridgeSnapshot.phase == CallBridgePhase.ACTIVE -> "通话桥接进行中 · Opus 双向低延迟透传"
         bridgeSnapshot.phase == CallBridgePhase.RINGING -> "来电响铃中，等待 Safari 网页端接听"
-        enabled -> "已开启，来电自动建立 WSS 语音通道并推送 Bark 来电链接"
+        enabled -> "已开启，优先通过 QUIC/Opus 转发（不可用时自动回退 WSS）"
         else -> "未开启（来电仍按普通文字通知转发）"
     }
 
