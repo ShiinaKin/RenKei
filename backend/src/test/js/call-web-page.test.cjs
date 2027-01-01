@@ -265,9 +265,9 @@ test('WebTransport supports Safari/WebKit datagrams.createWritable() without dat
     run("handleControlMessage({type:'state',state:'OFFHOOK'})");
     run('sendAudioPacket(new Uint8Array([1, 0, 0, 0, 0, 1, 42]))');
     assert.equal(sentDatagrams.length, 1);
-    assert.equal(run('metricsEl.textContent'), 'QUIC · PCM 16k\nRX:0 TX:1');
+    assert.equal(run('metricsEl.textContent'), 'QUIC · PCM 16k');
     run('droppedRxFrames = 2; updateMetrics()');
-    assert.equal(run('metricsEl.textContent'), 'QUIC · PCM 16k\nRX:0 TX:1 · 丢弃:2');
+    assert.equal(run('metricsEl.textContent'), 'QUIC · PCM 16k · 丢弃:2');
   } finally {
     run("markEnded('test')");
   }
@@ -354,6 +354,7 @@ test('startWebAudio prefers AudioWorkletNode and cleans up port handler on stop'
   });
   const run = code => vm.runInContext(code, browser);
   run(script);
+  run('keypadBtn.disabled = true');
   try {
     run("session = {sessionId: 's', wsToken: 't'}; connectWebSocket(); ws.onopen()");
     run("handleControlMessage({type:'ready',state:'RINGING',codec:'pcm'})");
@@ -411,6 +412,7 @@ test('startWebAudio falls back to ScriptProcessorNode when AudioWorklet addModul
   });
   const run = code => vm.runInContext(code, browser);
   run(script);
+  run('keypadBtn.disabled = true');
   try {
     run("session = {sessionId: 's', wsToken: 't'}; connectWebSocket(); ws.onopen()");
     run("handleControlMessage({type:'ready',state:'RINGING',codec:'pcm'})");
@@ -449,4 +451,87 @@ test('audio-worklet processor batches 128-sample render quanta into 960-sample f
   assert.equal(posted[0].data.length, 960);
   assert.equal(posted[1].data.length, 960);
   assert.equal(posted[0].transfer[0], posted[0].data.buffer);
+});
+
+test('renderCaller shows contact name as headline with number subtitle, or number alone when absent', () => {
+  const { run } = openPage();
+  run("renderCaller('+86 13800138000', '张三')");
+  assert.equal(run('callerNumberEl.textContent'), '张三');
+  assert.equal(run('callerSubEl.textContent'), '+86 13800138000');
+  assert.equal(run('callerSubEl.hidden'), false);
+
+  run("renderCaller('+86 13800138000', '')");
+  assert.equal(run('callerNumberEl.textContent'), '+86 13800138000');
+  assert.equal(run('callerSubEl.textContent'), '');
+  assert.equal(run('callerSubEl.hidden'), true);
+
+  run("renderCaller('+86 13800138000', '+86 13800138000')");
+  assert.equal(run('callerNumberEl.textContent'), '+86 13800138000');
+  assert.equal(run('callerSubEl.hidden'), true);
+});
+
+test('accept disables ignore while requesting mic, enables hangup before OFFHOOK, and unlocks keypad on OFFHOOK', async () => {
+  let resolveMedia;
+  let rejectMedia;
+  const frames = [];
+  class WebSocket {
+    static OPEN = 1;
+    readyState = 1;
+    send(text) { frames.push(JSON.parse(text)); }
+    close() { this.readyState = 3; }
+  }
+  class AudioContext {
+    resume() {}
+    async close() {}
+    createMediaStreamSource() { return fakeNode(); }
+    createScriptProcessor() { return fakeNode(); }
+    createGain() { return fakeNode(); }
+  }
+  const makePermission = () => new Promise((res, rej) => { resolveMedia = res; rejectMedia = rej; });
+  let nextPerm = makePermission();
+  const browser = vm.createContext({
+    location: { hash: '', protocol: 'https:', host: 'example.test' },
+    WebSocket, TextEncoder, TextDecoder, clearInterval, setInterval, clearTimeout, setTimeout,
+    document: { getElementById: fakeNode, createElement: fakeNode },
+    navigator: { mediaDevices: { getUserMedia: () => nextPerm } },
+    window: { addEventListener() {}, AudioContext },
+  });
+  const run = code => vm.runInContext(code, browser);
+  run(script);
+  run('keypadBtn.disabled = true');
+  try {
+    run("session = {sessionId: 's', wsToken: 't'}; connectWebSocket(); ws.onopen()");
+    run("handleControlMessage({type:'ready',state:'RINGING',codec:'pcm'})");
+    assert.equal(run('endBtn.disabled'), false);
+
+    // Clicking accept immediately disables ignore while awaiting mic permission.
+    const firstAttempt = run('acceptBtn.onclick()');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(run('endBtn.disabled'), true);
+    run('endBtn.onclick()');
+    assert.equal(run('isEnded'), false);
+
+    // Mic denial restores ignore button.
+    rejectMedia(new Error('denied'));
+    await firstAttempt;
+    assert.equal(run('endBtn.disabled'), false);
+    assert.equal(run('acceptBtn.disabled'), false);
+
+    // Second attempt succeeds: endBtn becomes enabled hangup; keypad stays locked until OFFHOOK.
+    nextPerm = makePermission();
+    const secondAttempt = run('acceptBtn.onclick()');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(run('endBtn.disabled'), true);
+    resolveMedia({ getTracks: () => [{ stop() {} }] });
+    await secondAttempt;
+    assert.equal(run('endBtn.textContent'), '挂断');
+    assert.equal(run('endBtn.disabled'), false);
+    assert.equal(run('keypadBtn.disabled'), true);
+    assert.equal(frames.at(-1).type, 'accept');
+
+    run("handleControlMessage({type:'state',state:'OFFHOOK'})");
+    assert.equal(run('keypadBtn.disabled'), false);
+  } finally {
+    run("markEnded('test')");
+  }
 });

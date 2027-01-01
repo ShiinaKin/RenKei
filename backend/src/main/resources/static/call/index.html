@@ -11,24 +11,27 @@
 </head>
 <body>
   <main>
-    <section class="panel">
-      <div id="statusBadge" class="badge">正在连接会话…</div>
+    <section class="panel status-panel">
+      <div class="status-row">
+        <div id="statusBadge" class="badge">正在连接会话…</div>
+        <p id="timer" class="timer">00:00</p>
+      </div>
       <h1 id="callerNumber" class="caller">RenKei 来电</h1>
-      <p id="timer" class="timer">00:00</p>
+      <p id="callerSub" class="caller-sub" hidden></p>
       <p id="statusDetail" class="meta">正在从服务器获取通话信息…</p>
       <div id="metrics" class="metrics"></div>
       <div id="errorText" class="error"></div>
     </section>
 
-    <section class="panel">
+    <section id="controlsPanel" class="panel controls-panel">
       <div class="controls">
         <button id="acceptBtn" class="btn accept" disabled>接听</button>
         <button id="endBtn" class="btn danger" disabled>忽略</button>
         <button id="muteBtn" class="btn" disabled>静音</button>
         <button id="keypadBtn" class="btn" disabled>拨号盘</button>
       </div>
-      <button id="rejectBtn" class="btn danger full" hidden>拒接来电（所有设备）</button>
-      <button id="transferBtn" class="btn full" hidden>转接到其他设备</button>
+      <button id="rejectBtn" class="btn danger full secondary" hidden>拒接来电（所有设备）</button>
+      <button id="transferBtn" class="btn full secondary" hidden>转接到其他设备</button>
       <div id="keypad" class="keypad"></div>
     </section>
   </main>

@@ -1,5 +1,6 @@
 const statusBadge = document.getElementById('statusBadge');
 const callerNumberEl = document.getElementById('callerNumber');
+const callerSubEl = document.getElementById('callerSub');
 const timerEl = document.getElementById('timer');
 const statusDetail = document.getElementById('statusDetail');
 const metricsEl = document.getElementById('metrics');
@@ -11,6 +12,7 @@ const endBtn = document.getElementById('endBtn');
 const muteBtn = document.getElementById('muteBtn');
 const keypadBtn = document.getElementById('keypadBtn');
 const keypadEl = document.getElementById('keypad');
+const controlsPanel = document.getElementById('controlsPanel');
 const callScriptEl = document.getElementById('callScript');
 
 const WORKLET_URL =
@@ -71,8 +73,6 @@ let isMuted = false;
 let audioConfirmed = false;
 let isEnded = false;
 let nextPlayTime = 0;
-let rxFrames = 0;
-let txFrames = 0;
 let droppedRxFrames = 0;
 let txSeq = 0;
 let lastRxSeq = -1;
@@ -108,16 +108,29 @@ function showError(msg) {
   errorText.textContent = msg || '';
 }
 
+function renderCaller(callerNumber, callerName) {
+  const number = (callerNumber || '').trim();
+  const name = (callerName || '').trim();
+  if (name && name !== number) {
+    callerNumberEl.textContent = name;
+    if (callerSubEl) {
+      callerSubEl.textContent = number;
+      callerSubEl.hidden = !number;
+    }
+    return;
+  }
+  callerNumberEl.textContent = number || '未知号码';
+  if (callerSubEl) {
+    callerSubEl.textContent = '';
+    callerSubEl.hidden = true;
+  }
+}
+
 function updateMetrics() {
   const tLabel = transportKind === 'wt' ? 'QUIC' : 'WSS';
   const cLabel = activeCodec === 'opus' ? 'Opus 48k' : 'PCM 16k';
-  const summary = tLabel + ' · ' + cLabel;
-  if (!isAccepted && rxFrames === 0 && txFrames === 0) {
-    metricsEl.textContent = summary;
-    return;
-  }
   const dropSuffix = droppedRxFrames > 0 ? ' · 丢弃:' + droppedRxFrames : '';
-  metricsEl.textContent = summary + '\nRX:' + rxFrames + ' TX:' + txFrames + dropSuffix;
+  metricsEl.textContent = tLabel + ' · ' + cLabel + dropSuffix;
 }
 
 function startTimer() {
@@ -158,14 +171,10 @@ function sendAudioPacket(packetUint8) {
   if (!audioConfirmed || isMuted || isEnded) return;
   if (transportKind === 'wt' && wtDatagramWriter) {
     wtDatagramWriter.write(packetUint8).catch(() => {});
-    txFrames++;
-    updateMetrics();
     return;
   }
   if (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 16384) {
     ws.send(packetUint8.buffer);
-    txFrames++;
-    updateMetrics();
   }
 }
 
@@ -229,6 +238,15 @@ function clearResumeTimer() {
   resumeTimer = null;
 }
 
+function closeKeypad() {
+  keypadEl.classList.remove('open');
+  if (keypadBtn.classList && keypadBtn.classList.remove) keypadBtn.classList.remove('toggled');
+  keypadBtn.textContent = '拨号盘';
+  if (controlsPanel && controlsPanel.classList && controlsPanel.classList.remove) {
+    controlsPanel.classList.remove('keypad-mode');
+  }
+}
+
 function transportLost() {
   if (isEnded) return;
   if (!isAccepted || accepting || hangingUp) {
@@ -243,7 +261,7 @@ function transportLost() {
   transferBtn.textContent = '转接到其他设备';
   muteBtn.disabled = true;
   keypadBtn.disabled = true;
-  keypadEl.classList.remove('open');
+  closeKeypad();
   acceptBtn.disabled = false;
   acceptBtn.textContent = '重新连接';
   endBtn.disabled = true;
@@ -268,7 +286,7 @@ function markEnded(reason) {
   endBtn.disabled = true;
   muteBtn.disabled = true;
   keypadBtn.disabled = true;
-  keypadEl.classList.remove('open');
+  closeKeypad();
   closeTransport();
 }
 
@@ -279,6 +297,7 @@ function playFloat32Pcm(samples, sampleRate) {
     nextPlayTime = now + 0.04;
   } else if (nextPlayTime > now + 0.28) {
     droppedRxFrames++;
+    updateMetrics();
     return;
   }
   const buffer = audioCtx.createBuffer(1, samples.length, sampleRate);
@@ -344,8 +363,6 @@ function handleIncomingAudioPacket(rawBytes) {
     }
   }
   lastRxSeq = seq;
-  rxFrames++;
-  updateMetrics();
 
   if (codecTag === CODEC_TAG_OPUS) {
     const decoder = ensureOpusDecoder();
@@ -360,6 +377,7 @@ function handleIncomingAudioPacket(rawBytes) {
       rxTimestampUs += 20000;
     } catch (_) {
       droppedRxFrames++;
+      updateMetrics();
     }
     return;
   }
@@ -577,6 +595,9 @@ function handleControlMessage(msg) {
   switch (msg.type) {
     case 'ready':
       transportReady = true;
+      if (msg.callerNumber || msg.callerName) {
+        renderCaller(msg.callerNumber || (session && session.callerNumber), msg.callerName || (session && session.callerName));
+      }
       if (msg.codec === 'pcm') activeCodec = 'pcm';
       if (resumeTimer !== null) {
         clearResumeTimer();
@@ -642,8 +663,10 @@ function handleControlMessage(msg) {
         transferBtn.hidden = false;
         transferBtn.textContent = '转接到其他设备';
         audioConfirmed = true;
+        keypadBtn.disabled = false;
         setBadge('通话中', 'active');
         endBtn.textContent = '挂断';
+        endBtn.disabled = false;
         startTimer();
       } else if (msg.state === 'IDLE') {
         markEnded(msg.detail || '对方已挂断');
@@ -826,6 +849,7 @@ acceptBtn.onclick = async () => {
   if (isAccepted || isEnded || accepting) return;
   accepting = true;
   rejectBtn.disabled = true;
+  endBtn.disabled = true;
   showError('');
   acceptBtn.disabled = true;
   setBadge('正在接通…', '');
@@ -836,13 +860,13 @@ acceptBtn.onclick = async () => {
     rejectBtn.hidden = true;
     endBtn.textContent = '挂断';
     muteBtn.disabled = false;
-    keypadBtn.disabled = false;
     if (resumeTimer !== null) {
       const connectedWt = await connectWebTransport();
       if (!connectedWt) {
         connectWebSocket();
       }
     } else {
+      endBtn.disabled = false;
       sendControl({ type: 'accept', codec: activeCodec });
     }
   } catch (err) {
@@ -851,6 +875,7 @@ acceptBtn.onclick = async () => {
     isAccepted = false;
     acceptBtn.disabled = false;
     rejectBtn.disabled = false;
+    endBtn.disabled = resumeTimer !== null;
     setBadge('麦克风授权失败', 'ended');
     showError('无法打开麦克风，请在 Safari 浏览器允许麦克风权限后重试：' + (err && err.message ? err.message : err));
   } finally {
@@ -859,7 +884,7 @@ acceptBtn.onclick = async () => {
 };
 
 endBtn.onclick = () => {
-  if (isEnded) return;
+  if (isEnded || accepting) return;
   if (!isAccepted) {
     sendControl({ type: 'ignore' });
     markEnded('已在本机忽略，其他设备仍可接听');
@@ -893,8 +918,12 @@ muteBtn.onclick = () => {
 };
 
 keypadBtn.onclick = () => {
-  keypadEl.classList.toggle('open');
-  keypadBtn.classList.toggle('toggled', keypadEl.classList.contains('open'));
+  const isOpen = keypadEl.classList.toggle('open');
+  keypadBtn.classList.toggle('toggled', isOpen);
+  keypadBtn.textContent = isOpen ? '收起' : '拨号盘';
+  if (controlsPanel && controlsPanel.classList && controlsPanel.classList.toggle) {
+    controlsPanel.classList.toggle('keypad-mode', isOpen);
+  }
 };
 
 // Navigation is not consent to reject or hang up a cellular call.
@@ -931,7 +960,7 @@ async function bootstrap(forceSocket = false) {
       return;
     }
     if (session.codec === 'pcm') activeCodec = 'pcm';
-    callerNumberEl.textContent = session.callerNumber || '未知号码';
+    renderCaller(session.callerNumber, session.callerName);
     statusDetail.textContent = '音频模式：' + modeLabel(session.audioMode);
     const connectedWt = !forceSocket && await connectWebTransport();
     if (!connectedWt) {
