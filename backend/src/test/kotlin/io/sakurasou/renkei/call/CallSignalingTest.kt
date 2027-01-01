@@ -8,6 +8,7 @@ import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
+import io.ktor.client.statement.bodyAsBytes
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
@@ -28,6 +29,7 @@ import io.ktor.websocket.readBytes
 import io.ktor.websocket.readText
 import io.sakurasou.renkei.config.BarkConfig
 import io.sakurasou.renkei.controller.authenticatedCallRoutes
+import io.sakurasou.renkei.controller.publicAssetRoutes
 import io.sakurasou.renkei.controller.publicCallRoutes
 import io.sakurasou.renkei.model.dao.notification.NotificationTargetDAO
 import io.sakurasou.renkei.model.dao.relation.SubcribeRelationDAO
@@ -93,6 +95,7 @@ class CallSignalingTest {
                 }
                 configureSockets()
                 routing {
+                    publicAssetRoutes()
                     publicCallRoutes(sessionManager)
                     authenticate("auth-jwt") {
                         authenticatedCallRoutes(sessionManager, dispatcher)
@@ -105,6 +108,18 @@ class CallSignalingTest {
                 JWT.create()
                     .withClaim("device_id", "android-device-1")
                     .sign(Algorithm.HMAC256(jwtSecret))
+
+            for (path in listOf("/assets/icon.png", "/assets/icon-sms.png", "/assets/icon-call.png")) {
+                val iconResponse = client.get(path)
+                assertEquals(HttpStatusCode.OK, iconResponse.status)
+                assertEquals(ContentType.Image.PNG.toString(), iconResponse.headers[HttpHeaders.ContentType])
+                val iconBytes = iconResponse.bodyAsBytes()
+                assertTrue(iconBytes.size > 1000)
+                assertEquals(0x89.toByte(), iconBytes[0])
+                assertEquals('P'.code.toByte(), iconBytes[1])
+                assertEquals('N'.code.toByte(), iconBytes[2])
+                assertEquals('G'.code.toByte(), iconBytes[3])
+            }
 
             val pageResponse = client.get("/call")
             assertEquals(HttpStatusCode.OK, pageResponse.status)
@@ -124,6 +139,8 @@ class CallSignalingTest {
             val push = capturedPushes.single()
             assertTrue(push.call)
             assertEquals("timeSensitive", push.level)
+            assertEquals("renkei 通话", push.group)
+            assertEquals("https://renkei.example/assets/icon-call.png", push.icon)
             val callUrl = assertNotNull(push.url)
             val webToken = callUrl.substringAfter("#")
             assertTrue(webToken.isNotBlank())

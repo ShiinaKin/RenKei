@@ -14,6 +14,7 @@ import io.sakurasou.renkei.controller.deviceRoutes
 import io.sakurasou.renkei.controller.messageRoute
 import io.sakurasou.renkei.controller.notificationMessageRoutes
 import io.sakurasou.renkei.controller.notificationTargetRoutes
+import io.sakurasou.renkei.controller.publicAssetRoutes
 import io.sakurasou.renkei.controller.publicCallRoutes
 import io.sakurasou.renkei.controller.subscriptionRoutes
 import io.sakurasou.renkei.di.inject
@@ -33,6 +34,7 @@ fun Application.configureRouting() {
         exceptionHandler()
     }
     routing {
+        publicAssetRoutes()
         notificationMessageRoutes(messageAccessTokenDAO)
         publicCallRoutes(callSessionManager)
         authenticate("auth-basic") {

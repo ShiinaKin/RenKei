@@ -6,6 +6,8 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="robots" content="noindex,nofollow">
+  <link rel="icon" type="image/png" href="/assets/icon-call.png">
+  <link rel="apple-touch-icon" href="/assets/icon-call.png">
   <title>RenKei 语音通话</title>
   <style>
     :root {

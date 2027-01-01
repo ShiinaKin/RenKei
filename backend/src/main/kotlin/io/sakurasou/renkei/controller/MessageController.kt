@@ -63,7 +63,7 @@ private fun Route.sendMessage(
         post {
             val decryptedContent = call.receiveDecryptedContent(deviceDAO) ?: return@post
             val messageRequest =
-                runCatching { Json.decodeFromString<MessageRequest>(decryptedContent) }
+                runCatching { messageJson.decodeFromString<MessageRequest>(decryptedContent) }
                     .getOrElse {
                         call.respond(HttpStatusCode.BadRequest, "Invalid message payload")
                         return@post
@@ -83,7 +83,13 @@ private fun Route.sendMessage(
                             timestamp = System.currentTimeMillis(),
                         ),
                     ).also {
-                        messageNotification.notify(deviceUniqueID, it, title, content)
+                        messageNotification.notify(
+                            messageFromDeviceID = deviceUniqueID,
+                            messageID = it,
+                            title = title,
+                            content = content,
+                            category = messageRequest.category,
+                        )
                     }
             logger.info(
                 "Stored message and scheduled notifications: messageId={}, publisherRef={}, contentBytes={}",
@@ -144,4 +150,5 @@ private fun Route.getMessage(
     }
 }
 
+private val messageJson = Json { ignoreUnknownKeys = true }
 private val logger = LoggerFactory.getLogger("MessageController")

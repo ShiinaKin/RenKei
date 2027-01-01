@@ -46,6 +46,9 @@ class CallNotificationDispatcher(
                             "收到来自 $callerNumber 的来电（未配置 BARK_PUBLIC_BASE_URL，无法附带通话链接）"
                         },
                     url = callUrl,
+                    group = barkConfig?.callGroup,
+                    icon = barkConfig?.callIcon?.toString(),
+                    suppressDefaultIcon = barkConfig != null && barkConfig.callIcon == null,
                     call = true,
                     level = "timeSensitive",
                     notificationId = "renkei-call-$sessionId",

@@ -23,7 +23,7 @@ fun Route.notificationMessageRoutes(messageAccessTokenDAO: MessageAccessTokenDAO
             call.response.header("X-Robots-Tag", "noindex, nofollow")
             call.response.header(
                 "Content-Security-Policy",
-                "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'",
+                "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'",
             )
             call.respondText(MESSAGE_PAGE, ContentType.Text.Html, HttpStatusCode.OK)
         }
@@ -69,6 +69,8 @@ private const val MESSAGE_PAGE = """<!doctype html>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex,nofollow">
+  <link rel="icon" type="image/png" href="/assets/icon-sms.png">
+  <link rel="apple-touch-icon" href="/assets/icon-sms.png">
   <title>RenKei 消息</title>
   <style>
     :root { color-scheme: light dark; font-family: -apple-system, BlinkMacSystemFont, sans-serif; }

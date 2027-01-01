@@ -1,6 +1,7 @@
 package io.sakurasou.renkei.notification
 
 import io.sakurasou.renkei.config.BarkConfig
+import io.sakurasou.renkei.controller.request.MessageCategory
 import io.sakurasou.renkei.model.dao.message.MessageAccessTokenDAO
 import io.sakurasou.renkei.model.dao.message.RedeemedMessage
 import io.sakurasou.renkei.model.dao.notification.NotificationTargetDAO
@@ -103,6 +104,47 @@ class MessageNotificationTest {
                 "https://renkei.example/notification-message#${"a".repeat(43)}",
                 bark.requests.single().message.url,
             )
+            assertEquals("renkei 短信", bark.requests.single().message.group)
+            assertEquals("https://renkei.example/assets/icon-sms.png", bark.requests.single().message.icon)
+            notification.close()
+        }
+
+    @Test
+    fun `separates SMS, call, and test notifications into distinct groups and icons`() =
+        runBlocking {
+            val relations = FakeRelations(listOf("iphone" to DevicePlatform.IOS))
+            val targets = FakeNotificationTargets(mutableMapOf("iphone" to "barkKey123"))
+            val bark =
+                FakeBarkNotifier(
+                    mutableListOf(
+                        BarkPushResult.Accepted(100),
+                        BarkPushResult.Accepted(101),
+                        BarkPushResult.Accepted(102),
+                    ),
+                )
+            val config =
+                BarkConfig(
+                    baseURL = URI.create("https://api.day.app"),
+                    publicBaseURL = URI.create("https://renkei.example"),
+                    title = "RenKei",
+                    group = "RenKei",
+                    encryptionKey = "12345678901234567890123456789012",
+                    requestTimeout = Duration.ofSeconds(10),
+                    messageLinkTTL = Duration.ofMinutes(10),
+                )
+            val notification = MessageNotification(relations, targets, bark, barkConfig = config)
+
+            notification.notify("publisher", 97, "10086", "验证码 123456", MessageCategory.SMS).join()
+            notification.notify("publisher", 98, "+86 13800138000", "来电", MessageCategory.CALL).join()
+            notification.notify("publisher", 99, "RenKei 模拟通知", "测试", MessageCategory.TEST).join()
+
+            val byId = bark.requests.associateBy { it.messageID }
+            assertEquals("RenKei 短信", byId.getValue(97).message.group)
+            assertEquals("https://renkei.example/assets/icon-sms.png", byId.getValue(97).message.icon)
+            assertEquals("RenKei 通话", byId.getValue(98).message.group)
+            assertEquals("https://renkei.example/assets/icon-call.png", byId.getValue(98).message.icon)
+            assertEquals("RenKei", byId.getValue(99).message.group)
+            assertEquals("https://renkei.example/assets/icon.png", byId.getValue(99).message.icon)
             notification.close()
         }
 

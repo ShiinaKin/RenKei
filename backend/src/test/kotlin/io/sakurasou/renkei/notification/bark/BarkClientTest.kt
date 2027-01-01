@@ -16,7 +16,9 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
@@ -61,7 +63,46 @@ class BarkClientTest {
         assertEquals("renkei", encryptedPayload.group)
         assertEquals("renkei-message-42", encryptedPayload.id)
         assertEquals("https://renkei.example/notification-message#token", encryptedPayload.url)
+        assertEquals("https://renkei.example/assets/icon.png", encryptedPayload.icon)
+        assertEquals("renkei 短信", config.smsGroup)
+        assertEquals("renkei 通话", config.callGroup)
+        assertEquals(URI.create("https://renkei.example/assets/icon-sms.png"), config.smsIcon)
+        assertEquals(URI.create("https://renkei.example/assets/icon-call.png"), config.callIcon)
         assertEquals("1", encryptedPayload.isArchive)
+    }
+
+    @Test
+    fun `applies per-notification group and icon overrides and supports disabling icon`() {
+        val customPayload =
+            client.buildPayload(
+                "abcDEF123",
+                7,
+                BarkNotification(
+                    body = "incoming call",
+                    title = "+86 13800138000",
+                    group = "RenKei 通话",
+                    icon = "https://cdn.example.com/call.png?v=2",
+                ),
+            )
+        val customEncrypted = decrypt(customPayload)
+        assertEquals("RenKei 通话", customEncrypted.group)
+        assertEquals("https://cdn.example.com/call.png?v=2", customEncrypted.icon)
+
+        val suppressedPayload =
+            client.buildPayload(
+                "abcDEF123",
+                8,
+                BarkNotification(
+                    body = "incoming call",
+                    group = "RenKei 通话",
+                    suppressDefaultIcon = true,
+                ),
+            )
+        assertNull(decrypt(suppressedPayload).icon)
+
+        assertFailsWith<IllegalArgumentException> {
+            config.copy(icon = URI.create("http://insecure.example/icon.png"))
+        }
     }
 
     @Test

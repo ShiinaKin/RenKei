@@ -1,6 +1,7 @@
 package io.sakurasou.renkei.notification
 
 import io.sakurasou.renkei.config.BarkConfig
+import io.sakurasou.renkei.controller.request.MessageCategory
 import io.sakurasou.renkei.model.dao.message.MessageAccessTokenDAO
 import io.sakurasou.renkei.model.dao.notification.NotificationTargetDAO
 import io.sakurasou.renkei.model.dao.relation.SubcribeRelationDAO
@@ -39,9 +40,10 @@ class MessageNotification(
         messageID: Long,
         title: String,
         content: String,
+        category: MessageCategory? = null,
     ): Job =
         scope.launch {
-            runCatching { notifySubscribers(messageFromDeviceID, messageID, title, content) }
+            runCatching { notifySubscribers(messageFromDeviceID, messageID, title, content, category) }
                 .onFailure { error ->
                     if (error is CancellationException) throw error
                     logger.error("Failed to dispatch notification for message {}", messageID, error)
@@ -53,6 +55,7 @@ class MessageNotification(
         messageID: Long,
         title: String,
         content: String,
+        category: MessageCategory?,
     ) = supervisorScope {
         val subscribers =
             subscribeRelationDAO
@@ -66,7 +69,7 @@ class MessageNotification(
         )
         subscribers.forEach { (subscriberDeviceID, _) ->
             launch {
-                runCatching { notifyBarkTarget(subscriberDeviceID, messageID, title, content) }
+                runCatching { notifyBarkTarget(subscriberDeviceID, messageID, title, content, category) }
                     .onFailure { error ->
                         if (error is CancellationException) throw error
                         logger.error(
@@ -85,6 +88,7 @@ class MessageNotification(
         messageID: Long,
         title: String,
         content: String,
+        category: MessageCategory?,
     ) {
         val deviceKey =
             notificationTargetDAO.getTarget(subscriberDeviceID, NotificationProvider.BARK)
@@ -93,7 +97,7 @@ class MessageNotification(
                     return
                 }
 
-        val notification = buildNotification(subscriberDeviceID, messageID, title, content)
+        val notification = buildNotification(subscriberDeviceID, messageID, title, content, category)
 
         var attempt = 1
         while (true) {
@@ -142,17 +146,38 @@ class MessageNotification(
         messageID: Long,
         title: String,
         content: String,
+        category: MessageCategory?,
     ): BarkNotification {
+        val (group, icon, suppressDefaultIcon) = resolveRouting(category)
+
         if (Json.encodeToString(content).toByteArray(Charsets.UTF_8).size <= MAX_INLINE_CONTENT_BYTES) {
-            return BarkNotification(body = content, title = title)
+            return BarkNotification(
+                body = content,
+                title = title,
+                group = group,
+                icon = icon,
+                suppressDefaultIcon = suppressDefaultIcon,
+            )
         }
 
         val config =
             barkConfig
-                ?: return BarkNotification(body = utf8Prefix(content, MAX_INLINE_CONTENT_BYTES), title = title)
+                ?: return BarkNotification(
+                    body = utf8Prefix(content, MAX_INLINE_CONTENT_BYTES),
+                    title = title,
+                    group = group,
+                    icon = icon,
+                    suppressDefaultIcon = suppressDefaultIcon,
+                )
         val tokenDAO =
             messageAccessTokenDAO
-                ?: return BarkNotification(body = utf8Prefix(content, MAX_INLINE_CONTENT_BYTES), title = title)
+                ?: return BarkNotification(
+                    body = utf8Prefix(content, MAX_INLINE_CONTENT_BYTES),
+                    title = title,
+                    group = group,
+                    icon = icon,
+                    suppressDefaultIcon = suppressDefaultIcon,
+                )
         val expiresAt = Math.addExact(System.currentTimeMillis(), config.messageLinkTTL.toMillis())
         val token = tokenDAO.issue(messageID, subscriberDeviceID, expiresAt)
         logger.info(
@@ -165,7 +190,22 @@ class MessageNotification(
             body = utf8Prefix(content, LONG_MESSAGE_PREVIEW_BYTES) + "\n\n点击查看并复制全文",
             url = config.messageURL(token).toString(),
             title = title,
+            group = group,
+            icon = icon,
+            suppressDefaultIcon = suppressDefaultIcon,
         )
+    }
+
+    private fun resolveRouting(category: MessageCategory?): Triple<String?, String?, Boolean> {
+        val config = barkConfig ?: return Triple(null, null, false)
+        return when (category) {
+            MessageCategory.CALL ->
+                Triple(config.callGroup, config.callIcon?.toString(), config.callIcon == null)
+            MessageCategory.TEST ->
+                Triple(config.group, config.icon?.toString(), config.icon == null)
+            MessageCategory.SMS, null ->
+                Triple(config.smsGroup, config.smsIcon?.toString(), config.smsIcon == null)
+        }
     }
 
     private fun utf8Prefix(

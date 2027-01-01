@@ -53,14 +53,21 @@ class BarkClient(
         messageID: Long,
         message: BarkNotification,
     ): BarkPushPayload {
+        val resolvedIcon =
+            if (message.suppressDefaultIcon) {
+                null
+            } else {
+                message.icon?.trim()?.takeIf(String::isNotEmpty) ?: config.icon?.toString()
+            }
         val encryptedPayload =
             json.encodeToString(
                 BarkEncryptedPayload(
                     title = message.title?.takeIf(String::isNotBlank) ?: config.title,
                     body = message.body.ifBlank { DEFAULT_BODY },
-                    group = config.group,
+                    group = message.group?.trim()?.takeIf(String::isNotEmpty) ?: config.group,
                     id = message.notificationId?.takeIf(String::isNotBlank) ?: "renkei-message-$messageID",
                     url = message.url,
+                    icon = resolvedIcon,
                     call = if (message.call) "1" else null,
                     level = message.level?.takeIf(String::isNotBlank),
                     sound = message.sound?.takeIf(String::isNotBlank),
