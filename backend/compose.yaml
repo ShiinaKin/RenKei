@@ -8,7 +8,7 @@ services:
     restart: unless-stopped
     ports:
       - "${HTTP_PORT:-8080}:8080"
-      - "${CALL_QUIC_PORT:-8443}:${CALL_QUIC_PORT:-8443}/udp"
+      - "${CALL_QUIC_PORT:-8443}:8443/udp"
     environment:
       JAVA_OPTS: ${JAVA_OPTS:--Xms128m -Xmx512m}
       DATABASE_DRIVER: ${DATABASE_DRIVER:-org.sqlite.JDBC}
@@ -38,7 +38,7 @@ services:
       CALL_ACTIVE_TTL_SECONDS: ${CALL_ACTIVE_TTL_SECONDS:-7200}
       CALL_QUIC_ENABLED: ${CALL_QUIC_ENABLED:-false}
       CALL_QUIC_HOST: ${CALL_QUIC_HOST:-0.0.0.0}
-      CALL_QUIC_PORT: ${CALL_QUIC_PORT:-8443}
+      CALL_QUIC_PORT: 8443
       CALL_QUIC_PUBLIC_URL: ${CALL_QUIC_PUBLIC_URL:-}
       CALL_QUIC_CERT_PATH: ${CALL_QUIC_CERT_PATH:-/app/certs/fullchain.pem}
       CALL_QUIC_KEY_PATH: ${CALL_QUIC_KEY_PATH:-/app/certs/privkey.pem}

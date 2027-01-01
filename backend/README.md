@@ -156,7 +156,7 @@ openssl rand -base64 24
    - `CALL_QUIC_KEY_PATH` 需为无密码保护的 PEM 私钥（原生兼容 PKCS#8 `BEGIN PRIVATE KEY`、acme.sh 默认的 SEC1 `BEGIN EC PRIVATE KEY` 及 PKCS#1 `BEGIN RSA PRIVATE KEY`）。
    - **支持 ACME 零重启自动热重载**：后端默认每 60 秒（`CALL_QUIC_CERT_RELOAD_SECONDS`）按文件内容校验证书与私钥变化并原子切换 `QuicSslContext`，进行中的通话不会中断，新连接自动使用新证书。
    - **Docker 挂载注意**：请挂载**证书目录**（例如 `-v /path/to/certs:/app/certs:ro`；Certbot 软链场景挂载 `-v /etc/letsencrypt:/etc/letsencrypt:ro`），不要挂载单个文件，以免 ACME 原子替换改变 inode 后容器内仍看到旧文件。
-3. **放行 UDP 端口并配置证书目录**：在云主机安全组与本机防火墙放行 `8443/udp`，[`compose.yaml`](compose.yaml) 已默认启用 `${CALL_QUIC_PORT:-8443}:${CALL_QUIC_PORT:-8443}/udp` 映射与 `${CALL_QUIC_CERT_DIR:-./certs}:/app/certs:ro` 证书目录挂载。
+3. **放行 UDP 端口并配置证书目录**：在云主机安全组与本机防火墙放行 `8443/udp`（或你在 `.env` 中自定义的 `CALL_QUIC_PORT`），[`compose.yaml`](compose.yaml) 已默认启用 `${CALL_QUIC_PORT:-8443}:8443/udp` 映射（容器内固定监听 `8443/udp`）与 `${CALL_QUIC_CERT_DIR:-./certs}:/app/certs:ro` 证书目录挂载。
 4. **开启环境变量**：复制 [`.env.example`](.env.example) 为 `.env`，修改以下配置后执行 `docker compose up -d`：
    ```env
    CALL_QUIC_ENABLED=true
