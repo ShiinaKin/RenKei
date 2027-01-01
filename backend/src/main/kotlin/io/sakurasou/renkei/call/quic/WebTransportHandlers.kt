@@ -14,6 +14,7 @@ import io.netty.handler.codec.http3.Http3HeadersFrame
 import io.netty.handler.codec.http3.Http3RequestStreamInboundHandler
 import io.netty.handler.codec.quic.QuicChannel
 import io.netty.handler.codec.quic.QuicStreamChannel
+import io.netty.handler.codec.quic.QuicStreamResetException
 import io.netty.handler.codec.quic.QuicStreamType
 import io.netty.util.ReferenceCountUtil
 import io.sakurasou.renkei.call.CallControlMessage
@@ -407,6 +408,18 @@ internal class WebTransportControlStreamHandler(
     override fun channelInactive(ctx: ChannelHandlerContext) {
         controls.close()
         super.channelInactive(ctx)
+    }
+
+    override fun exceptionCaught(
+        ctx: ChannelHandlerContext,
+        cause: Throwable,
+    ) {
+        if (cause is QuicStreamResetException) {
+            wtLogger.debug("WebTransport control stream reset by peer: {}", cause.message)
+        } else {
+            wtLogger.warn("WebTransport control stream error", cause)
+        }
+        ctx.close()
     }
 
     private fun drainLines(ctx: ChannelHandlerContext) {

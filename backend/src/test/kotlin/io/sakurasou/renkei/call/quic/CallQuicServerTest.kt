@@ -466,9 +466,11 @@ class CallQuicServerTest {
                 assertEquals(4L, advertised.get(0xc671706aL))
                 assertEquals(4L, advertised.get(0x14e9cd29L))
                 assertEquals(1L, advertised.get(0x2c7cf000L))
-                assertEquals(CallQuicServer.INITIAL_MAX_DATA, advertised.get(0x2b61L))
-                assertEquals(CallQuicServer.INITIAL_MAX_UNI_STREAMS, advertised.get(0x2b64L))
-                assertEquals(CallQuicServer.INITIAL_MAX_BIDI_STREAMS, advertised.get(0x2b65L))
+                // Do not advertise 0x2b61/0x2b64/0x2b65 flow-control settings: WebKit rejects them
+                // without full WebTransport capsule flow-control support.
+                assertEquals(null, advertised.get(0x2b61L))
+                assertEquals(null, advertised.get(0x2b64L))
+                assertEquals(null, advertised.get(0x2b65L))
 
                 val h3ConnectStream =
                     Http3
