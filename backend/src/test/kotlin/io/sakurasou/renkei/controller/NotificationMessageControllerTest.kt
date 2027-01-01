@@ -32,6 +32,7 @@ class NotificationMessageControllerTest {
             assertEquals(HttpStatusCode.OK, page.status)
             assertEquals("no-store", page.headers["Cache-Control"])
             assertFalse(page.headers.toString().contains(VALID_TOKEN))
+            assertTrue(page.bodyAsText().contains("""<script data-cfasync="false">"""))
 
             val first =
                 client.post("/notification-message/redeem") {

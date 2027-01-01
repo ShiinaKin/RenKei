@@ -156,7 +156,7 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
     </section>
   </main>
 
-  <script>
+  <script data-cfasync="false">
     const statusBadge = document.getElementById('statusBadge');
     const callerNumberEl = document.getElementById('callerNumber');
     const timerEl = document.getElementById('timer');
@@ -170,11 +170,20 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
     const keypadEl = document.getElementById('keypad');
 
     const TOKEN_CACHE_KEY = 'renkei-call-token';
+    function readCachedToken() {
+      try { return sessionStorage.getItem(TOKEN_CACHE_KEY) || ''; } catch (_) { return ''; }
+    }
+    function writeCachedToken(value) {
+      try { sessionStorage.setItem(TOKEN_CACHE_KEY, value); } catch (_) {}
+    }
+    function clearCachedToken() {
+      try { sessionStorage.removeItem(TOKEN_CACHE_KEY); } catch (_) {}
+    }
     const rawHash = location.hash ? location.hash.slice(1) : '';
-    const token = rawHash || sessionStorage.getItem(TOKEN_CACHE_KEY) || '';
+    const token = rawHash || readCachedToken();
     if (rawHash) {
-      sessionStorage.setItem(TOKEN_CACHE_KEY, rawHash);
-      history.replaceState(null, '', location.pathname);
+      writeCachedToken(rawHash);
+      try { history.replaceState(null, '', location.pathname); } catch (_) {}
     }
 
     let session = null;
@@ -258,7 +267,7 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
       if (isEnded) return;
       isEnded = true;
       stopAudio();
-      sessionStorage.removeItem(TOKEN_CACHE_KEY);
+      clearCachedToken();
       setBadge('通话已结束', 'ended');
       statusDetail.textContent = reason || '通话会话已关闭';
       acceptBtn.disabled = true;

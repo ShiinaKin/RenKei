@@ -86,7 +86,7 @@ private const val MESSAGE_PAGE = """<!doctype html>
 </head>
 <body>
   <main><article><h1>RenKei 消息</h1><pre id="content">正在读取…</pre><button id="copy" disabled>复制全文</button></article></main>
-  <script>
+  <script data-cfasync="false">
     const content = document.getElementById('content');
     const copy = document.getElementById('copy');
     const cacheKey = 'renkei-redeemed-message';

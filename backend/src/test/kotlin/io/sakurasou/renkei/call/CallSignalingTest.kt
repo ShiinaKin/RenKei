@@ -123,7 +123,9 @@ class CallSignalingTest {
 
             val pageResponse = client.get("/call")
             assertEquals(HttpStatusCode.OK, pageResponse.status)
-            assertTrue(pageResponse.bodyAsText().contains("RenKei 语音通话"))
+            val pageBody = pageResponse.bodyAsText()
+            assertTrue(pageBody.contains("RenKei 语音通话"))
+            assertTrue(pageBody.contains("""<script data-cfasync="false">"""))
 
             val createResponse =
                 client.post("/call/sessions") {
