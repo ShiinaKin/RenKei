@@ -283,7 +283,10 @@ internal class WebTransportConnectHandler(
         val protocol = headers.protocol()?.toString().orEmpty()
         val rawPath = headers.path()?.toString().orEmpty().substringBefore('?')
 
-        if (method.equals("CONNECT", ignoreCase = true) && protocol.equals("webtransport", ignoreCase = true)) {
+        val isWebTransportProtocol =
+            protocol.equals("webtransport", ignoreCase = true) ||
+                protocol.equals("webtransport-h3", ignoreCase = true)
+        if (method.equals("CONNECT", ignoreCase = true) && isWebTransportProtocol) {
             val callSessionId = extractWebSessionId(rawPath)
             if (callSessionId != null) {
                 val stream = ctx.channel() as QuicStreamChannel
@@ -301,7 +304,11 @@ internal class WebTransportConnectHandler(
                 val responseHeaders =
                     DefaultHttp3Headers()
                         .status("200")
-                        .add("sec-webtransport-http3-draft", "draft02")
+                        .apply {
+                            if (protocol.equals("webtransport", ignoreCase = true)) {
+                                add("sec-webtransport-http3-draft", "draft02")
+                            }
+                        }
                 ctx.writeAndFlush(DefaultHttp3HeadersFrame(responseHeaders))
                 wtLogger.info(
                     "Accepted WebTransport CONNECT: callSession={}, connectStreamId={}",

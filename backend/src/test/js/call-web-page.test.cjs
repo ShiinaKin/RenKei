@@ -225,3 +225,70 @@ test('closed WebTransport with a stalled reader still falls back once', async ()
   await new Promise(resolve => setTimeout(resolve, run('WT_CONTROL_DRAIN_MS') + 50));
   assert.equal(fallbacks(), 1);
 });
+
+test('WebTransport supports Safari/WebKit datagrams.createWritable() without datagrams.writable', async () => {
+  const page = openPage();
+  const { browser, run } = page;
+  let closed;
+  const sentDatagrams = [];
+  const control = { read: () => new Promise(() => {}) };
+  const controlWriter = { async write() {}, async close() {}, releaseLock() {} };
+  const datagramWriter = {
+    async write(pkt) { sentDatagrams.push(pkt); },
+    releaseLock() {},
+  };
+  let createWritableCalls = 0;
+  browser.WebTransport = class {
+    ready = Promise.resolve();
+    closed = new Promise(resolve => { closed = resolve; });
+    datagrams = {
+      readable: { getReader: () => ({ read: () => new Promise(() => {}) }) },
+      createWritable: () => {
+        createWritableCalls++;
+        return { getWriter: () => datagramWriter };
+      },
+    };
+    async createBidirectionalStream() {
+      return { readable: { getReader: () => control }, writable: { getWriter: () => controlWriter } };
+    }
+    close() { if (closed) closed(); }
+  };
+  try {
+    run("closeTransport(); session.wtUrl = 'https://example.test/wt'");
+    assert.equal(await run('connectWebTransport()'), true);
+    assert.equal(createWritableCalls, 1);
+    assert.equal(run('transportKind'), 'wt');
+    assert.match(run('metricsEl.textContent'), /^QUIC/);
+    run("handleControlMessage({type:'ready',state:'RINGING',codec:'pcm'})");
+    await run('acceptBtn.onclick()');
+    run("handleControlMessage({type:'state',state:'OFFHOOK'})");
+    run('sendAudioPacket(new Uint8Array([1, 0, 0, 0, 0, 1, 42]))');
+    assert.equal(sentDatagrams.length, 1);
+  } finally {
+    run("markEnded('test')");
+  }
+});
+
+test('WebTransport reconnect falls back to WSS without re-redeeming when WT fails', async () => {
+  const { run, control, sockets, browser } = openPage();
+  let fallbacks = 0;
+  browser.fallback = () => { fallbacks++; };
+  browser.WebTransport = class {
+    ready = Promise.reject(new Error('WT unavailable'));
+    closed = new Promise(() => {});
+    close() {}
+  };
+  try {
+    run("session.wtUrl = 'https://example.test/wt'; bootstrap = fallback");
+    await run('acceptBtn.onclick()');
+    control({ type: 'state', state: 'OFFHOOK' });
+    sockets[0].onclose();
+    assert.equal(run('acceptBtn.textContent'), '重新连接');
+    await run('acceptBtn.onclick()');
+    assert.equal(fallbacks, 0);
+    assert.equal(sockets.length, 2);
+    assert.equal(run('transportKind'), 'ws');
+  } finally {
+    run("markEnded('test')");
+  }
+});

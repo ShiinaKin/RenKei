@@ -810,10 +810,19 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
 
         const bidi = await candidate.createBidirectionalStream();
         if (isEnded) { candidate.close(); return true; }
+        const datagramWritable =
+          candidate.datagrams && typeof candidate.datagrams.createWritable === 'function'
+            ? candidate.datagrams.createWritable()
+            : candidate.datagrams && candidate.datagrams.writable;
+        if (!datagramWritable) {
+          throw new Error('WebTransport datagrams writable unavailable');
+        }
+        const controlWriter = bidi.writable.getWriter();
+        const datagramWriter = datagramWritable.getWriter();
         wt = candidate;
         transportKind = 'wt';
-        wtControlWriter = bidi.writable.getWriter();
-        wtDatagramWriter = candidate.datagrams.writable.getWriter();
+        wtControlWriter = controlWriter;
+        wtDatagramWriter = datagramWriter;
 
         sendControl({ type: 'auth', token: session.wsToken });
 
@@ -823,6 +832,9 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
           if (candidate !== wt || isEnded) return;
           if (transportReady) {
             transportLost();
+          } else if (resumeTimer !== null) {
+            closeTransport();
+            connectWebSocket();
           } else {
             closeTransport();
             // Auth may already have consumed this page's first connection ticket.
@@ -856,7 +868,9 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
             while (!isEnded) {
               const { value, done } = await reader.read();
               if (done || candidate !== wt || isEnded) break;
-              if (value) handleIncomingAudioPacket(value);
+              if (value) {
+                handleIncomingAudioPacket(value instanceof Uint8Array ? value : new Uint8Array(value));
+              }
             }
           } catch (_) {}
         })();
@@ -872,10 +886,17 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
 
         updateMetrics();
         return true;
-      } catch (_) {
+      } catch (err) {
+        if (typeof console !== 'undefined' && console.warn) {
+          console.warn('WebTransport failed, falling back to WSS:', err);
+        }
         if (wt === candidate && wt !== null) {
           closeTransport();
-          bootstrap(true);
+          if (resumeTimer !== null) {
+            connectWebSocket();
+          } else {
+            bootstrap(true);
+          }
           return true;
         }
         if (candidate && candidate !== wt) {
@@ -936,7 +957,10 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
         muteBtn.disabled = false;
         keypadBtn.disabled = false;
         if (resumeTimer !== null) {
-          connectWebSocket();
+          const connectedWt = await connectWebTransport();
+          if (!connectedWt) {
+            connectWebSocket();
+          }
         } else {
           sendControl({ type: 'accept', codec: activeCodec });
         }

@@ -136,12 +136,12 @@ class CallQuicServer private constructor(
         const val H3_ALPN = "h3"
         const val ANDROID_QUIC_ALPN = "renkei-quic"
 
-        private const val IDLE_TIMEOUT_SECONDS = 45L
-        private const val INITIAL_MAX_DATA = 4_000_000L
+        internal const val IDLE_TIMEOUT_SECONDS = 45L
+        internal const val INITIAL_MAX_DATA = 4_000_000L
         private const val INITIAL_MAX_STREAM_DATA = 512_000L
         private const val INITIAL_MAX_UNI_STREAM_DATA = 256_000L
-        private const val INITIAL_MAX_BIDI_STREAMS = 64L
-        private const val INITIAL_MAX_UNI_STREAMS = 32L
+        internal const val INITIAL_MAX_BIDI_STREAMS = 64L
+        internal const val INITIAL_MAX_UNI_STREAMS = 32L
         private const val MAX_UDP_PAYLOAD_SIZE = 1_350L
         private const val DATAGRAM_QUEUE_LENGTH = 128
 
@@ -259,6 +259,11 @@ private class QuicAlpnDispatcherHandler(
                         .apply {
                             put(SETTINGS_ENABLE_WEBTRANSPORT, 1L)
                             put(SETTINGS_WEBTRANSPORT_MAX_SESSIONS, MAX_WEBTRANSPORT_SESSIONS)
+                            put(SETTINGS_WT_MAX_SESSIONS, MAX_WEBTRANSPORT_SESSIONS)
+                            put(SETTINGS_WT_ENABLED, 1L)
+                            put(SETTINGS_WT_INITIAL_MAX_DATA, CallQuicServer.INITIAL_MAX_DATA)
+                            put(SETTINGS_WT_INITIAL_MAX_STREAMS_UNI, CallQuicServer.INITIAL_MAX_UNI_STREAMS)
+                            put(SETTINGS_WT_INITIAL_MAX_STREAMS_BIDI, CallQuicServer.INITIAL_MAX_BIDI_STREAMS)
                         }
 
                 pipeline.addLast(WebTransportDatagramHandler(registry, sessionManager, scope))
@@ -293,6 +298,11 @@ private class QuicAlpnDispatcherHandler(
     private companion object {
         const val SETTINGS_ENABLE_WEBTRANSPORT = 0x2b603742L
         const val SETTINGS_WEBTRANSPORT_MAX_SESSIONS = 0xc671706aL
+        const val SETTINGS_WT_MAX_SESSIONS = 0x14e9cd29L
+        const val SETTINGS_WT_ENABLED = 0x2c7cf000L
+        const val SETTINGS_WT_INITIAL_MAX_DATA = 0x2b61L
+        const val SETTINGS_WT_INITIAL_MAX_STREAMS_UNI = 0x2b64L
+        const val SETTINGS_WT_INITIAL_MAX_STREAMS_BIDI = 0x2b65L
         const val MAX_WEBTRANSPORT_SESSIONS = 4L
     }
 }

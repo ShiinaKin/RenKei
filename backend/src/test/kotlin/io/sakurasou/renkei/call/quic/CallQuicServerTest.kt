@@ -19,6 +19,7 @@ import io.netty.handler.codec.http3.Http3DataFrame
 import io.netty.handler.codec.http3.Http3HeadersFrame
 import io.netty.handler.codec.http3.Http3RequestStreamInboundHandler
 import io.netty.handler.codec.http3.Http3Settings
+import io.netty.handler.codec.http3.Http3SettingsFrame
 import io.netty.handler.codec.quic.QuicChannel
 import io.netty.handler.codec.quic.QuicClientCodecBuilder
 import io.netty.handler.codec.quic.QuicSslContextBuilder
@@ -413,6 +414,98 @@ class CallQuicServerTest {
                 assertEquals("transferred", ended.reason)
                 assertFalse(connectInputClosed.isDone)
                 connectStream.close().sync()
+
+                // 3. Verify Safari 26.4 / draft-14..15 compatibility: server SETTINGS + :protocol = webtransport-h3
+                val serverSettingsFuture = CompletableFuture<Http3Settings>()
+                val h3ConnectHeadersFuture = CompletableFuture<io.netty.handler.codec.http3.Http3Headers>()
+                val webUdpH3 =
+                    Bootstrap()
+                        .group(webGroup)
+                        .channel(NioDatagramChannel::class.java)
+                        .handler(
+                            QuicClientCodecBuilder()
+                                .sslContext(webSsl)
+                                .maxIdleTimeout(10, TimeUnit.SECONDS)
+                                .initialMaxData(1_000_000)
+                                .initialMaxStreamDataBidirectionalLocal(256_000)
+                                .initialMaxStreamDataUnidirectional(128_000)
+                                .initialMaxStreamsBidirectional(16)
+                                .initialMaxStreamsUnidirectional(16)
+                                .datagram(32, 32)
+                                .build(),
+                        ).bind(0)
+                        .sync()
+                        .channel()
+                val webQuicH3 =
+                    QuicChannel
+                        .newBootstrap(webUdpH3)
+                        .handler(
+                            Http3ClientConnectionHandler(
+                                object : ChannelInboundHandlerAdapter() {
+                                    override fun channelRead(
+                                        ctx: ChannelHandlerContext,
+                                        msg: Any,
+                                    ) {
+                                        if (msg is Http3SettingsFrame) {
+                                            serverSettingsFuture.complete(msg.settings())
+                                        }
+                                        ctx.fireChannelRead(msg)
+                                    }
+                                },
+                                null,
+                                null,
+                                DefaultHttp3SettingsFrame(clientH3Settings),
+                                true,
+                                settingsValidator,
+                            ),
+                        ).remoteAddress(InetSocketAddress("127.0.0.1", server.boundPort))
+                        .connect()
+                        .get(5, TimeUnit.SECONDS)
+                val advertised = serverSettingsFuture.get(5, TimeUnit.SECONDS)
+                assertEquals(1L, advertised.get(0x2b603742L))
+                assertEquals(4L, advertised.get(0xc671706aL))
+                assertEquals(4L, advertised.get(0x14e9cd29L))
+                assertEquals(1L, advertised.get(0x2c7cf000L))
+                assertEquals(CallQuicServer.INITIAL_MAX_DATA, advertised.get(0x2b61L))
+                assertEquals(CallQuicServer.INITIAL_MAX_UNI_STREAMS, advertised.get(0x2b64L))
+                assertEquals(CallQuicServer.INITIAL_MAX_BIDI_STREAMS, advertised.get(0x2b65L))
+
+                val h3ConnectStream =
+                    Http3
+                        .newRequestStream(
+                            webQuicH3,
+                            object : Http3RequestStreamInboundHandler() {
+                                override fun channelRead(
+                                    ctx: ChannelHandlerContext,
+                                    frame: Http3HeadersFrame,
+                                ) {
+                                    h3ConnectHeadersFuture.complete(frame.headers())
+                                }
+
+                                override fun channelRead(
+                                    ctx: ChannelHandlerContext,
+                                    frame: Http3DataFrame,
+                                ) {
+                                    ReferenceCountUtil.release(frame)
+                                }
+
+                                override fun channelInputClosed(ctx: ChannelHandlerContext) = Unit
+                            },
+                        ).get(5, TimeUnit.SECONDS)
+                val h3ConnectHeaders =
+                    DefaultHttp3Headers()
+                        .method("CONNECT")
+                        .scheme("https")
+                        .authority("localhost:${server.boundPort}")
+                        .path("/call/wt/web/${created.sessionId}")
+                        .protocol("webtransport-h3")
+                h3ConnectStream.writeAndFlush(DefaultHttp3HeadersFrame(h3ConnectHeaders)).sync()
+                val h3Resp = h3ConnectHeadersFuture.get(5, TimeUnit.SECONDS)
+                assertEquals("200", h3Resp.status()?.toString())
+                assertEquals(null, h3Resp.get("sec-webtransport-http3-draft"))
+                h3ConnectStream.close().sync()
+                webQuicH3.close().sync()
+                webUdpH3.close().sync()
 
                 androidQuic.close().sync()
                 webQuic.close().sync()
