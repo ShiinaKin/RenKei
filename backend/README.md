@@ -110,6 +110,7 @@ Android 宿主机 -> POST /message/send -> 订阅关系查询
 | `CALL_QUIC_PUBLIC_URL` | 公网可直连的 HTTPS Origin（如 `https://wt.example.com:8443`）；若启用 Cloudflare 必须为灰云 DNS Only | 启用 QUIC 时必填 |
 | `CALL_QUIC_CERT_PATH` | PEM 格式 TLS 证书链路径（含中间证书，需覆盖 `CALL_QUIC_PUBLIC_URL` 域名） | 启用 QUIC 时必填 |
 | `CALL_QUIC_KEY_PATH` | PEM 格式 TLS 私钥路径（PKCS#8） | 启用 QUIC 时必填 |
+| `CALL_QUIC_CERT_RELOAD_SECONDS` | ACME 证书自动热重载检测间隔（秒），`0` 为关闭 | `60` |
 
 生成 32 字符 Bark 加密密钥：
 
@@ -140,7 +141,8 @@ openssl rand -base64 24
 2. **准备公网受信任 TLS 证书与私钥**：
    - `CALL_QUIC_CERT_PATH` 需为包含中间证书的完整 PEM 证书链（如 `fullchain.pem`），域名需覆盖 `CALL_QUIC_PUBLIC_URL`（已有 `*.example.com` 泛域名完整链可直接复用，禁止自签证书）。
    - `CALL_QUIC_KEY_PATH` 需为无密码保护的 PEM 私钥（建议 PKCS#8）。
-   - 若证书由 Certbot 管理（`/etc/letsencrypt/live/...` 为软链接），请挂载整个 `/etc/letsencrypt:/etc/letsencrypt:ro` 避免容器内断链。
+   - **支持 ACME 零重启自动热重载**：后端默认每 60 秒（`CALL_QUIC_CERT_RELOAD_SECONDS`）按文件内容校验证书与私钥变化并原子切换 `QuicSslContext`，进行中的通话不会中断，新连接自动使用新证书。
+   - **Docker 挂载注意**：请挂载**证书目录**（例如 `-v /path/to/certs:/app/certs:ro`；Certbot 软链场景挂载 `-v /etc/letsencrypt:/etc/letsencrypt:ro`），不要挂载单个文件，以免 ACME 原子替换改变 inode 后容器内仍看到旧文件。
 3. **放行 UDP 端口并挂载证书卷**：在云主机安全组与本机防火墙放行 `8443/udp`，并在 [`compose.yaml`](compose.yaml) 中取消注释 `${CALL_QUIC_CERT_DIR:-./certs}:/app/certs:ro` 卷挂载（已预置 `${CALL_QUIC_PORT:-8443}:${CALL_QUIC_PORT:-8443}/udp` 映射）。
 4. **开启环境变量**：复制 [`.env.example`](.env.example) 为 `.env`，修改以下配置后执行 `docker compose up -d`：
    ```env

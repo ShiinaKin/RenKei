@@ -10,6 +10,7 @@ data class CallQuicConfig(
     val publicUrl: URI,
     val certPath: String,
     val keyPath: String,
+    val certReloadInterval: Duration = Duration.ofSeconds(DEFAULT_CERT_RELOAD_SECONDS),
 ) {
     init {
         require(host.isNotBlank()) { "Call QUIC bind host is required" }
@@ -19,6 +20,7 @@ data class CallQuicConfig(
         }
         require(certPath.isNotBlank()) { "Call QUIC certPath is required" }
         require(keyPath.isNotBlank()) { "Call QUIC keyPath is required" }
+        require(!certReloadInterval.isNegative) { "Call QUIC certReloadInterval must not be negative" }
     }
 
     val publicOrigin: String
@@ -37,6 +39,7 @@ data class CallQuicConfig(
     companion object {
         const val DEFAULT_QUIC_HOST = "0.0.0.0"
         const val DEFAULT_QUIC_PORT = 8443
+        const val DEFAULT_CERT_RELOAD_SECONDS = 60L
     }
 }
 
@@ -79,12 +82,16 @@ fun Application.loadCallForwardingConfig(): CallForwardingConfig {
                 environment.config.propertyOrNull("call.quic.certPath")?.getString()?.trim().orEmpty()
             val keyPath =
                 environment.config.propertyOrNull("call.quic.keyPath")?.getString()?.trim().orEmpty()
+            val certReloadSeconds =
+                environment.config.propertyOrNull("call.quic.certReloadSeconds")?.getString()?.trim()?.toLongOrNull()
+                    ?.takeIf { it >= 0 } ?: CallQuicConfig.DEFAULT_CERT_RELOAD_SECONDS
             CallQuicConfig(
                 host = host,
                 port = port,
                 publicUrl = URI.create(publicUrlRaw),
                 certPath = certPath,
                 keyPath = keyPath,
+                certReloadInterval = Duration.ofSeconds(certReloadSeconds),
             )
         } else {
             null

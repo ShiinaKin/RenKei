@@ -69,7 +69,7 @@ docker compose up -d --build
 
 生产环境配置要点：
 - **HTTPS / WSS（必选）**：通过反向代理提供 HTTPS 与 `/call/ws/` WebSocket（`Upgrade` / `Connection`）转发，并将 `BARK_PUBLIC_BASE_URL` 指向公网 HTTPS 域名。
-- **QUIC / WebTransport（可选，端侧免配置）**：在 `.env` 开启 `CALL_QUIC_ENABLED=true` 并在 `backend/compose.yaml` 取消注释证书卷挂载，将独立直连子域名（如 `wt.example.com`，Cloudflare 需为**灰云 DNS Only**）指向源站并放行 `8443/udp`，挂载覆盖该域名的完整 PEM 证书链与无密码私钥即可（详细步骤与 Certbot 挂载提示见 [backend/README.md](backend/README.md#启用-quic--webtransport-配置指南)）。
+- **QUIC / WebTransport（可选，端侧免配置）**：在 `.env` 开启 `CALL_QUIC_ENABLED=true` 并在 `backend/compose.yaml` 取消注释证书目录挂载（支持 ACME 续期零重启热重载），将独立直连子域名（如 `wt.example.com`，Cloudflare 需为**灰云 DNS Only**）指向源站并放行 `8443/udp` 即可（详细步骤与目录挂载注意见 [backend/README.md](backend/README.md#启用-quic--webtransport-配置指南)）。
 
 ### 2. 构建与安装 Android 端
 

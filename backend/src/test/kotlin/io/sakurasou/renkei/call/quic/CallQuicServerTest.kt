@@ -30,15 +30,22 @@ import io.sakurasou.renkei.call.CallControlMessage
 import io.sakurasou.renkei.call.CallSessionManager
 import io.sakurasou.renkei.config.CallForwardingConfig
 import io.sakurasou.renkei.config.CallQuicConfig
+import java.io.File
 import java.net.InetSocketAddress
 import java.net.URI
+import java.security.cert.X509Certificate
+import java.time.Duration
+import java.util.Base64
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import kotlin.io.path.createTempDirectory
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -371,6 +378,149 @@ class CallQuicServerTest {
                 sessionManager.close()
             }
         }
+
+    @Test
+    fun `hot-reloads rotated PEM certificates for new QUIC handshakes without dropping existing connections`(): Unit =
+        runBlocking {
+            val certDir = createTempDirectory("renkei-quic-reload").toFile()
+            val certFile = File(certDir, "fullchain.pem")
+            val keyFile = File(certDir, "privkey.pem")
+
+            val bundleV1 =
+                CertificateBuilder()
+                    .ecp256()
+                    .subject("CN=renkei-cert-v1")
+                    .setIsCertificateAuthority(true)
+                    .addSanDnsName("localhost")
+                    .addSanIpAddress("127.0.0.1")
+                    .buildSelfSigned()
+            val bundleV2 =
+                CertificateBuilder()
+                    .ecp256()
+                    .subject("CN=renkei-cert-v2")
+                    .setIsCertificateAuthority(true)
+                    .addSanDnsName("localhost")
+                    .addSanIpAddress("127.0.0.1")
+                    .buildSelfSigned()
+
+            certFile.writeText(encodePem("CERTIFICATE", bundleV1.certificate.encoded))
+            keyFile.writeText(encodePem("PRIVATE KEY", bundleV1.keyPair.private.encoded))
+
+            val verifier = JWT.require(Algorithm.HMAC256(jwtSecret)).build()
+            val sessionManager = CallSessionManager()
+            val server =
+                CallQuicServer
+                    .fromFilesForTesting(
+                        certFile = certFile,
+                        keyFile = keyFile,
+                        certReloadInterval = Duration.ofMillis(100),
+                        sessionManager = sessionManager,
+                        jwtVerifier = verifier,
+                    ).start()
+
+            val clientGroup = MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory())
+            try {
+                val created = sessionManager.createSession("android-1", "+86 13800138000", "AUTO")
+                val androidJwt =
+                    JWT.create()
+                        .withClaim("device_id", "android-1")
+                        .sign(Algorithm.HMAC256(jwtSecret))
+
+                fun connectRawClient(): Pair<io.netty.channel.Channel, QuicChannel> {
+                    val ssl =
+                        QuicSslContextBuilder
+                            .forClient()
+                            .trustManager(InsecureTrustManagerFactory.INSTANCE)
+                            .applicationProtocols(CallQuicServer.ANDROID_QUIC_ALPN)
+                            .build()
+                    val udp =
+                        Bootstrap()
+                            .group(clientGroup)
+                            .channel(NioDatagramChannel::class.java)
+                            .handler(
+                                QuicClientCodecBuilder()
+                                    .sslContext(ssl)
+                                    .maxIdleTimeout(10, TimeUnit.SECONDS)
+                                    .initialMaxData(1_000_000)
+                                    .initialMaxStreamDataBidirectionalLocal(256_000)
+                                    .initialMaxStreamsBidirectional(16)
+                                    .datagram(16, 16)
+                                    .build(),
+                            ).bind(0)
+                            .sync()
+                            .channel()
+                    val quic =
+                        QuicChannel
+                            .newBootstrap(udp)
+                            .handler(ChannelInboundHandlerAdapter())
+                            .remoteAddress(InetSocketAddress("127.0.0.1", server.boundPort))
+                            .connect()
+                            .get(5, TimeUnit.SECONDS)
+                    return udp to quic
+                }
+
+                // 1. First client sees v1 certificate and stays connected across rotation.
+                val (udp1, quic1) = connectRawClient()
+                val peerCert1 = quic1.sslEngine()?.session?.peerCertificates?.firstOrNull() as? X509Certificate
+                assertEquals("CN=renkei-cert-v1", peerCert1?.subjectX500Principal?.name)
+
+                val controls1 = LinkedBlockingQueue<String>()
+                val stream1 =
+                    quic1
+                        .createStream(QuicStreamType.BIDIRECTIONAL, LineCollectorHandler(controls1))
+                        .get(5, TimeUnit.SECONDS)
+                stream1.writeAndFlush(
+                    Unpooled.copiedBuffer(
+                        json.encodeToString(
+                            CallControlMessage(type = "auth", sessionId = created.sessionId, token = androidJwt),
+                        ) + "\n",
+                        Charsets.UTF_8,
+                    ),
+                ).sync()
+                val ready1 = json.decodeFromString<CallControlMessage>(assertNotNull(controls1.poll(5, TimeUnit.SECONDS)))
+                assertEquals("ready", ready1.type)
+
+                // 2. Simulate half-finished ACME write (new cert + old key): reload must fail safely and keep v1.
+                certFile.writeText(encodePem("CERTIFICATE", bundleV2.certificate.encoded))
+                assertFalse(server.reloadCertificateNow())
+
+                // 3. Complete ACME rotation (matching new key): background reloader picks up v2 automatically.
+                keyFile.writeText(encodePem("PRIVATE KEY", bundleV2.keyPair.private.encoded))
+                var observedSubject: String? = null
+                repeat(20) {
+                    delay(100)
+                    val (udpProbe, quicProbe) = connectRawClient()
+                    observedSubject =
+                        (quicProbe.sslEngine()?.session?.peerCertificates?.firstOrNull() as? X509Certificate)
+                            ?.subjectX500Principal
+                            ?.name
+                    quicProbe.close().sync()
+                    udpProbe.close().sync()
+                    if (observedSubject == "CN=renkei-cert-v2") return@repeat
+                }
+                assertEquals("CN=renkei-cert-v2", observedSubject)
+
+                // 4. Existing connection from before rotation remains open and usable.
+                assertEquals(true, quic1.isActive)
+                assertEquals(true, stream1.isActive)
+
+                quic1.close().sync()
+                udp1.close().sync()
+            } finally {
+                clientGroup.shutdownGracefully(0, 1, TimeUnit.SECONDS)
+                server.close()
+                sessionManager.close()
+                certDir.deleteRecursively()
+            }
+        }
+}
+
+private fun encodePem(
+    type: String,
+    derBytes: ByteArray,
+): String {
+    val body = Base64.getMimeEncoder(64, "\n".toByteArray()).encodeToString(derBytes)
+    return "-----BEGIN $type-----\n$body\n-----END $type-----\n"
 }
 
 private class LineCollectorHandler(

@@ -23,17 +23,24 @@ import java.io.File
 import java.net.InetSocketAddress
 import java.security.PrivateKey
 import java.security.cert.X509Certificate
+import java.time.Duration
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import org.slf4j.LoggerFactory
 
 class CallQuicServer private constructor(
     private val host: String,
     private val port: Int,
-    private val sslContext: QuicSslContext,
+    private val sslContextProvider: () -> QuicSslContext,
+    private val sslReloader: ReloadableQuicSslContext?,
+    private val certReloadInterval: Duration,
     private val sessionManager: CallSessionManager,
     private val jwtVerifier: JWTVerifier,
 ) : AutoCloseable {
@@ -48,7 +55,7 @@ class CallQuicServer private constructor(
     fun start(): CallQuicServer {
         val codec =
             QuicServerCodecBuilder()
-                .sslContext(sslContext)
+                .sslEngineProvider { channel -> sslContextProvider().newEngine(channel.alloc()) }
                 .maxIdleTimeout(IDLE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
                 .initialMaxData(INITIAL_MAX_DATA)
                 .initialMaxStreamDataBidirectionalLocal(INITIAL_MAX_STREAM_DATA)
@@ -85,14 +92,34 @@ class CallQuicServer private constructor(
                 .channel()
 
         serverChannel = channel
+        startCertificateReloaderIfConfigured()
         logger.info(
-            "Netty 4.2 QUIC/WebTransport server listening on udp://{}:{} (ALPN: {}, {})",
+            "Netty 4.2 QUIC/WebTransport server listening on udp://{}:{} (ALPN: {}, {}, certHotReload={}s)",
             host,
             boundPort,
             H3_ALPN,
             ANDROID_QUIC_ALPN,
+            if (sslReloader != null && !certReloadInterval.isZero) certReloadInterval.seconds else 0L,
         )
         return this
+    }
+
+    internal fun reloadCertificateNow(): Boolean = sslReloader?.reloadIfChanged() ?: false
+
+    private fun startCertificateReloaderIfConfigured() {
+        val reloader = sslReloader ?: return
+        val intervalMillis = certReloadInterval.toMillis()
+        if (intervalMillis <= 0L) return
+        scope.launch {
+            while (isActive) {
+                delay(intervalMillis)
+                runCatching { reloader.reloadIfChanged() }
+                    .onFailure { error ->
+                        if (error is CancellationException) throw error
+                        logger.warn("Unexpected error while checking QUIC certificate updates", error)
+                    }
+            }
+        }
     }
 
     override fun close() {
@@ -123,19 +150,44 @@ class CallQuicServer private constructor(
             sessionManager: CallSessionManager,
             jwtVerifier: JWTVerifier,
         ): CallQuicServer {
-            val certFile = File(config.certPath)
-            val keyFile = File(config.keyPath)
-            require(certFile.isFile) { "Call QUIC certificate file not found: ${config.certPath}" }
-            require(keyFile.isFile) { "Call QUIC private key file not found: ${config.keyPath}" }
-            val sslContext =
-                QuicSslContextBuilder
-                    .forServer(keyFile, null, certFile)
-                    .applicationProtocols(H3_ALPN, ANDROID_QUIC_ALPN)
-                    .build()
+            val reloadableSsl =
+                ReloadableQuicSslContext(
+                    certFile = File(config.certPath),
+                    keyFile = File(config.keyPath),
+                    applicationProtocols = listOf(H3_ALPN, ANDROID_QUIC_ALPN),
+                )
             return CallQuicServer(
                 host = config.host,
                 port = config.port,
-                sslContext = sslContext,
+                sslContextProvider = reloadableSsl::current,
+                sslReloader = reloadableSsl,
+                certReloadInterval = config.certReloadInterval,
+                sessionManager = sessionManager,
+                jwtVerifier = jwtVerifier,
+            )
+        }
+
+        internal fun fromFilesForTesting(
+            host: String = "127.0.0.1",
+            port: Int = 0,
+            certFile: File,
+            keyFile: File,
+            certReloadInterval: Duration,
+            sessionManager: CallSessionManager,
+            jwtVerifier: JWTVerifier,
+        ): CallQuicServer {
+            val reloadableSsl =
+                ReloadableQuicSslContext(
+                    certFile = certFile,
+                    keyFile = keyFile,
+                    applicationProtocols = listOf(H3_ALPN, ANDROID_QUIC_ALPN),
+                )
+            return CallQuicServer(
+                host = host,
+                port = port,
+                sslContextProvider = reloadableSsl::current,
+                sslReloader = reloadableSsl,
+                certReloadInterval = certReloadInterval,
                 sessionManager = sessionManager,
                 jwtVerifier = jwtVerifier,
             )
@@ -157,7 +209,9 @@ class CallQuicServer private constructor(
             return CallQuicServer(
                 host = host,
                 port = port,
-                sslContext = sslContext,
+                sslContextProvider = { sslContext },
+                sslReloader = null,
+                certReloadInterval = Duration.ZERO,
                 sessionManager = sessionManager,
                 jwtVerifier = jwtVerifier,
             )

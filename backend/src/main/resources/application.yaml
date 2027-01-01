@@ -48,3 +48,4 @@ call:
     publicUrl: "$CALL_QUIC_PUBLIC_URL:"
     certPath: "$CALL_QUIC_CERT_PATH:"
     keyPath: "$CALL_QUIC_KEY_PATH:"
+    certReloadSeconds: "$CALL_QUIC_CERT_RELOAD_SECONDS:60"

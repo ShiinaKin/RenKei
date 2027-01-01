@@ -42,6 +42,7 @@ services:
       CALL_QUIC_PUBLIC_URL: ${CALL_QUIC_PUBLIC_URL:-}
       CALL_QUIC_CERT_PATH: ${CALL_QUIC_CERT_PATH:-/app/certs/fullchain.pem}
       CALL_QUIC_KEY_PATH: ${CALL_QUIC_KEY_PATH:-/app/certs/privkey.pem}
+      CALL_QUIC_CERT_RELOAD_SECONDS: ${CALL_QUIC_CERT_RELOAD_SECONDS:-60}
     volumes:
       - renkei-data:/app/data
       # Uncomment when CALL_QUIC_ENABLED=true (for Certbot symlinks, mount /etc/letsencrypt:/etc/letsencrypt:ro)
