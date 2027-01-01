@@ -31,6 +31,14 @@ class CallSignalingClientTest {
         assertEquals("cleanup", failure?.suppressed?.single()?.message)
     }
 
+    @Test
+    fun dtmfControlFramesPreserveOwnerEpochAndDigitId() {
+        val command = client.decodeControl("""{"type":"dtmf","dtmfId":5,"dtmfEpoch":2,"digit":"#"}""")
+        assertEquals(CallControlMessage(type = "dtmf", dtmfId = 5, dtmfEpoch = 2, digit = "#"), command)
+        val result = CallControlMessage(type = "dtmf_result", dtmfId = 5, dtmfEpoch = 2, reason = "sent")
+        assertEquals(result, client.decodeControl(client.encodeControl(result)))
+    }
+
     @Before
     fun setUp() {
         server = MockWebServer()

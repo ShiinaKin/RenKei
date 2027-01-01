@@ -25,7 +25,11 @@ class MultiDeviceCallTest {
         val audio = CopyOnWriteArrayList<ByteArray>()
         val closed = CompletableDeferred<String>()
 
-        override fun sendControl(text: String) { controls.add(Json.decodeFromString<CallControlMessage>(text)) }
+        var lastControlText = ""
+        override fun sendControl(text: String) {
+            lastControlText = text
+            controls.add(Json.decodeFromString<CallControlMessage>(text))
+        }
         override fun sendAudio(bytes: ByteArray) { audio.add(bytes.copyOf()) }
         override suspend fun sendControlAndClose(text: String, reason: String) {
             sendControl(text)
@@ -45,7 +49,8 @@ class MultiDeviceCallTest {
         suspend fun redeem(invite: String) = checkNotNull(manager.redeemWebToken(invite))
         suspend fun open(key: String) = Peer().also { assertTrue(manager.attachWebPeer(id, it, key)) }
         suspend fun send(peer: Peer, type: String, codec: String = "opus") {
-            manager.relayControlFromWeb(id, peer, Json.encodeToString(CallControlMessage(type, codec = codec)))
+            val control = CallControlMessage(type, codec = codec, digit = if (type == "dtmf") "1" else null)
+            manager.relayControlFromWeb(id, peer, Json.encodeToString(control))
         }
         suspend fun answer(peer: Peer) {
             send(peer, "accept")
@@ -209,6 +214,39 @@ class MultiDeviceCallTest {
         assertEquals(listOf(42, 43, 45), received())
         assertEquals(1, phone.controls.count { it.type == "accept" })
         assertTrue(phone.controls.none { it.type == "hangup" })
+    }
+
+    @Test
+    fun handoffAndDisconnectInvalidatePendingDigitsAndAcks() = testCall {
+        val a = open(redeem(invite("a")).wsToken)
+        val linkB = invite("b")
+        answer(a)
+        val key = """{"type":"dtmf","digit":"5","dtmfId":1,"dtmfEpoch":9}"""
+        manager.relayControlFromWeb(id, a, key)
+        assertEquals(0L, phone.controls.last().dtmfEpoch)
+        send(a, "offer_transfer")
+        val ticket = redeem(linkB).wsToken
+        val b = open(ticket)
+        val ack = CallControlMessage(type = "dtmf_result", reason = "sent", dtmfId = 1, dtmfEpoch = 0)
+        manager.relayControlFromAndroid(id, Json.encodeToString(ack))
+        assertEquals(ack, a.controls.last())
+        assertTrue(b.controls.none { it.type == "dtmf_result" })
+        send(b, "accept")
+        assertEquals("dtmf_reset", phone.controls.last().type)
+        val reset = Json.parseToJsonElement("""{"type":"dtmf_reset","dtmfEpoch":1}""")
+        assertEquals(reset, Json.parseToJsonElement(phone.lastControlText))
+        manager.relayControlFromAndroid(id, Json.encodeToString(ack))
+        assertTrue(b.controls.none { it.type == "dtmf_result" })
+        manager.relayControlFromWeb(id, b, key)
+        assertEquals(1L, phone.controls.last().dtmfEpoch)
+        manager.detachWebPeer(id, b)
+        assertEquals("dtmf_reset", phone.controls.last().type)
+        assertEquals(2L, phone.controls.last().dtmfEpoch)
+        val resumed = open(ticket)
+        manager.relayControlFromAndroid(id, Json.encodeToString(ack.copy(dtmfEpoch = 1)))
+        assertTrue(resumed.controls.none { it.type == "dtmf_result" })
+        manager.relayControlFromWeb(id, resumed, """{"type":"dtmf","digit":"12","dtmfId":2}""")
+        assertEquals("invalid", resumed.controls.last().reason)
     }
 
     @Test

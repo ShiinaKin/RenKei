@@ -23,7 +23,6 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -65,11 +64,12 @@ class CallBridgeService : Service() {
 
     // Exactly one session per Service lifetime. Never reuse listeners after shutdown.
     private val gate = CallAudioGate()
+    private lateinit var bridgeCall: BridgeCall
     private lateinit var serviceScope: CoroutineScope
     private lateinit var callStateMonitor: CallStateMonitor
     private val audioStarted = AtomicBoolean(false)
     private val stopping = AtomicBoolean(false)
-    private val dtmfChannel = Channel<Char>(capacity = DTMF_QUEUE_CAPACITY)
+    private lateinit var dtmfQueue: DtmfQueue
 
     @Volatile
     private var transport: CallTransport? = null
@@ -96,17 +96,23 @@ class CallBridgeService : Service() {
         super.onCreate()
         serviceScope = CoroutineScope(SupervisorJob() + ioDispatcher)
         callStateMonitor = CallStateMonitor(this)
-        serviceScope.launch {
-            for (digit in dtmfChannel) {
-                if (stopping.get() || !audioStarted.get()) continue
-                dispatchDtmfDigit(
-                    digit = digit,
-                    isTestSession = isTestSession,
-                    callControlExecutor = callControlExecutor,
-                    audioBridge = audioBridge,
-                )
-            }
-        }
+        dtmfQueue = DtmfQueue(
+            scope = serviceScope,
+            play = { digit ->
+                if (stopping.get() || !audioStarted.get() || !gate.canStart(isTestSession)) {
+                    false
+                } else {
+                    val result = if (isTestSession) {
+                        ToneResult.USE_AUDIO
+                    } else {
+                        callControlExecutor.sendDtmf(bridgeCall, digit)
+                    }
+                    finishDtmf(result, { audioBridge.injectDtmf(digit) }, audioBridge::clearDtmf)
+                }
+            },
+            reply = { transport.sendControlSafely(it) },
+            clearAudio = audioBridge::clearDtmf,
+        )
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -148,6 +154,7 @@ class CallBridgeService : Service() {
                     serviceScope.launch { finishBridgeEvent(callEvents, eventListener, eventId, false) }
                     return START_NOT_STICKY
                 }
+                bridgeCall = BridgeCall(intent.getLongExtra(EXTRA_CALL_CREATED_AT, 0L), caller)
                 runCatching {
                     startBridgeSession(
                         BridgeStartRequest(
@@ -177,7 +184,7 @@ class CallBridgeService : Service() {
 
     override fun onDestroy() {
         stopping.set(true)
-        dtmfChannel.close()
+        dtmfQueue.close()
         gate.close()
         callStateMonitor.stop()
         synchronized(this) { audioBridge.stop() }
@@ -346,10 +353,8 @@ class CallBridgeService : Service() {
                 serviceScope.launch {
                     shutdownSession(endCellularCall = !isTestSession, reason = "remote_${message.type}")
                 }
-            "dtmf" ->
-                if (audioStarted.get()) {
-                    message.digit?.firstOrNull()?.let { dtmfChannel.trySend(it) }
-                }
+            "dtmf" -> dtmfQueue.submit(message)
+            "dtmf_reset" -> message.dtmfEpoch?.let(dtmfQueue::reset)
             "ended" ->
                 serviceScope.launch {
                     shutdownSession(endCellularCall = false, reason = message.reason ?: "remote_ended")
@@ -365,8 +370,8 @@ class CallBridgeService : Service() {
                 isTestSession -> null
                 !phoneStateMonitorActive ->
                     "missing_phone_state_permission" to "无法监听通话状态，请先授予「电话状态」权限后重试"
-                !callControlExecutor.tryAcceptRingingCall(sawCellularActivity, gate.offHook) ->
-                    "accept_failed" to "接听电话失败，请授予接听电话权限或 Root 权限"
+                !callControlExecutor.tryAcceptRingingCall(bridgeCall, sawCellularActivity, gate.offHook) ->
+                    "accept_failed" to "无法接听目标来电，请在手机上确认来电状态和接听权限"
                 else -> null
             }
         if (failure != null) {
@@ -431,16 +436,20 @@ class CallBridgeService : Service() {
         reason: String,
     ) {
         if (!stopping.compareAndSet(false, true)) return
-        dtmfChannel.close()
+        dtmfQueue.close()
         gate.close()
         callStateMonitor.stop()
         synchronized(this) { audioBridge.stop() }
-        if (endCellularCall) {
-            runCatching { callControlExecutor.endCall() }
-                .onFailure { Log.w(TAG, "Failed to end cellular call", it) }
+        val finalReason = if (endCellularCall) {
+            val reject = reason == "remote_reject" || (reason == "local_stopped" && !gate.acceptRequested)
+            val ended = runCatching { callControlExecutor.endCall(bridgeCall, reject) }
+                .onFailure { Log.w(TAG, "Failed to end cellular call", it) }.getOrDefault(false)
+            if (ended) reason else "end_failed"
+        } else {
+            reason
         }
-        transport.sendControlSafely(CallControlMessage(type = "ended", reason = reason))
-        transport?.close(reason)
+        transport.sendControlSafely(CallControlMessage(type = "ended", reason = finalReason))
+        transport?.close(finalReason)
         transport = null
 
         val sessionId = currentSessionId
@@ -449,7 +458,7 @@ class CallBridgeService : Service() {
         if (sessionId != null && settings != null) {
             runCatching {
                 withTimeoutOrNull(SHUTDOWN_NOTIFY_TIMEOUT_MILLIS) {
-                    signalingClient.notifySessionEnded(settings, sessionId, reason)
+                    signalingClient.notifySessionEnded(settings, sessionId, finalReason)
                 }
             }.onFailure { Log.w(TAG, "Unable to notify backend session ended", it) }
         }
@@ -461,10 +470,10 @@ class CallBridgeService : Service() {
         private const val TAG = "CallBridgeService"
         private const val ACCEPT_CONFIRM_TIMEOUT_MILLIS = 15_000L
         private const val SHUTDOWN_NOTIFY_TIMEOUT_MILLIS = 3_000L
-        private const val DTMF_QUEUE_CAPACITY = 32
         private const val ACTION_START_INCOMING = "io.sakurasou.renkei.START_CALL_BRIDGE"
         private const val ACTION_START_TEST = "io.sakurasou.renkei.START_TEST_CALL_BRIDGE"
         private const val ACTION_STOP = "io.sakurasou.renkei.STOP_CALL_BRIDGE"
+        private const val EXTRA_CALL_CREATED_AT = "call_created_at"
         private const val EXTRA_DELIVERY_ID = "delivery_id"
         private const val EXTRA_EVENT_ID = "incoming_event_id"
         private const val EXTRA_CALLER_NUMBER = "caller_number"
@@ -478,6 +487,7 @@ class CallBridgeService : Service() {
             callerNumber: String,
             eventId: Long,
             deliveryId: String,
+            telecomCreatedAt: Long,
             callerName: String? = null,
         ): Boolean {
             val intent =
@@ -487,6 +497,7 @@ class CallBridgeService : Service() {
                     .putExtra(EXTRA_CALLER_NAME, callerName)
                     .putExtra(EXTRA_EVENT_ID, eventId)
                     .putExtra(EXTRA_DELIVERY_ID, deliveryId)
+                    .putExtra(EXTRA_CALL_CREATED_AT, telecomCreatedAt)
             return runCatching { context.startForegroundService(intent) }
                 .onFailure { Log.e(TAG, "Unable to start CallBridgeService for incoming call", it) }.isSuccess
         }
@@ -522,20 +533,26 @@ private suspend fun finishBridgeEvent(
 }
 
 private suspend fun CallControlExecutor.tryAcceptRingingCall(
+    target: BridgeCall,
     sawCellularActivity: Boolean,
     offHook: Boolean,
-): Boolean = sawCellularActivity && !offHook && runCatching { acceptCall() }.getOrDefault(false)
+): Boolean = sawCellularActivity && !offHook && runCatching { acceptCall(target) }.getOrDefault(false)
 
-private suspend fun dispatchDtmfDigit(
-    digit: Char,
-    isTestSession: Boolean,
-    callControlExecutor: CallControlExecutor,
-    audioBridge: CallAudioBridge,
-) {
-    val sentOutOfBand = !isTestSession && callControlExecutor.sendDtmf(digit)
-    if (!sentOutOfBand) {
-        audioBridge.injectDtmf(digit)
-        delay(FALLBACK_DTMF_SPACING_MILLIS)
+internal suspend fun finishDtmf(
+    result: ToneResult,
+    inject: () -> Boolean,
+    clear: () -> Unit,
+): Boolean = when {
+    result != ToneResult.USE_AUDIO -> result == ToneResult.SENT
+    !inject() -> false
+    else -> {
+        try {
+            delay(FALLBACK_DTMF_SPACING_MILLIS)
+        } catch (cancelled: CancellationException) {
+            clear()
+            throw cancelled
+        }
+        true
     }
 }
 

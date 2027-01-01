@@ -63,12 +63,13 @@ class IncomingCallScreeningService : CallScreeningService() {
 
         val callerNumber = callDetails.callerNumber()
         val receivedAt = callDetails.creationTimeMillis.takeIf { it > 0L } ?: System.currentTimeMillis()
-        persistIncomingCall(callerNumber, receivedAt)
+        persistIncomingCall(callerNumber, receivedAt, callDetails.creationTimeMillis)
     }
 
     private fun persistIncomingCall(
         callerNumber: String,
         receivedAt: Long,
+        telecomCreatedAt: Long,
     ) {
         CoroutineScope(SupervisorJob() + ioDispatcher).launch {
             val callerName = contactNameResolver.resolveDisplayName(callerNumber)
@@ -99,6 +100,7 @@ class IncomingCallScreeningService : CallScreeningService() {
                             receipt.callerNumber,
                             id,
                             event.eventId,
+                            telecomCreatedAt,
                             receipt.callerName,
                         )
                 if (!bridgeStarted) {

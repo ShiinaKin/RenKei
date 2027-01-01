@@ -8,7 +8,6 @@ import android.util.Log
 import dagger.hilt.android.AndroidEntryPoint
 import java.util.Collections
 import java.util.IdentityHashMap
-import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
@@ -18,6 +17,8 @@ import kotlinx.coroutines.sync.withLock
 
 interface TelecomCallHandle {
     val state: Int
+    val incomingCreatedAt: Long?
+    val incomingNumber: String?
 
     fun playDtmfTone(digit: Char)
 
@@ -36,6 +37,11 @@ interface TelecomCallHandle {
 private class AndroidTelecomCallHandle(
     private val call: Call,
 ) : TelecomCallHandle {
+    override val incomingCreatedAt =
+        call.details.takeIf { it.callDirection == Call.Details.DIRECTION_INCOMING }?.creationTimeMillis
+
+    override val incomingNumber = call.details.handle?.schemeSpecificPart
+
     override val state: Int
         get() = call.details.state
 
@@ -63,22 +69,41 @@ private class AndroidTelecomCallHandle(
     }
 }
 
+internal enum class ToneResult { SENT, USE_AUDIO, FAILED }
+
+internal class RegisteredCall(val handle: TelecomCallHandle) {
+    @Volatile
+    var removed = false
+}
+
+// Owned by one bridge only. Once selected, never switch to a different Telecom call.
+internal class BridgeCall(val createdAt: Long, private val number: String? = null) {
+    internal var selected: RegisteredCall? = null
+    internal var ambiguous = false
+
+    internal fun matches(call: TelecomCallHandle): Boolean {
+        val incoming = call.incomingCreatedAt ?: return false
+        return if (createdAt > 0L && incoming > 0L) {
+            createdAt == incoming
+        } else {
+            call.state == Call.STATE_RINGING && !number.isNullOrBlank() && number == call.incomingNumber
+        }
+    }
+}
+
 @Singleton
 class ActiveCallRegistry
 @Inject
 constructor() {
     private val lock = Any()
-    private val handles = LinkedHashMap<Any, TelecomCallHandle>()
-    private val bound = AtomicBoolean(false)
+    private val handles = LinkedHashMap<Any, RegisteredCall>()
     private val dtmfMutex = Mutex()
-
-    val isServiceBound: Boolean
-        get() = bound.get()
+    private var telecomObserved = false
 
     fun setServiceBound(isBound: Boolean) {
-        bound.set(isBound)
-        if (!isBound) {
-            clear()
+        synchronized(lock) {
+            // Losing the binding does not imply that the phone call ended.
+            if (isBound) telecomObserved = true else handles.clear()
         }
     }
 
@@ -87,59 +112,60 @@ constructor() {
         handle: TelecomCallHandle,
     ) {
         synchronized(lock) {
-            handles[key] = handle
+            telecomObserved = true
+            handles[key] = RegisteredCall(handle)
         }
     }
 
     fun unregister(key: Any) {
         synchronized(lock) {
-            handles.remove(key)
+            handles.remove(key)?.removed = true
         }
     }
 
-    fun clear() {
+    internal fun resolve(target: BridgeCall): TelecomCallHandle? =
         synchronized(lock) {
-            handles.clear()
+            val pinned = target.selected
+            when {
+                pinned != null -> pinned.handle.takeIf { pinned in handles.values }
+                target.ambiguous -> null
+                else -> select(target)
+            }
         }
+
+    private fun select(target: BridgeCall): TelecomCallHandle? {
+        val matches = handles.values.filter { target.matches(it.handle) }
+        val candidate = matches.singleOrNull()
+        val missingTime = target.createdAt <= 0L || matches.any { (it.handle.incomingCreatedAt ?: 0L) <= 0L }
+        target.ambiguous = matches.size > 1 || (missingTime && handles.size > 1)
+        return candidate?.takeUnless { target.ambiguous }?.also { target.selected = it }?.handle
     }
 
-    fun findActiveCall(): TelecomCallHandle? =
-        synchronized(lock) {
-            val all = handles.values.toList()
-            all.firstOrNull { it.state == Call.STATE_ACTIVE }
-                ?: all.firstOrNull { it.state == Call.STATE_DIALING }
-                ?: all.firstOrNull { it.state == Call.STATE_HOLDING }
-        }
+    // A permission grant alone does not mean this ROM actually binds the service.
+    internal fun allowsLegacyControl(): Boolean = synchronized(lock) { !telecomObserved }
 
-    fun findRingingCall(): TelecomCallHandle? =
-        synchronized(lock) {
-            handles.values.firstOrNull { it.state == Call.STATE_RINGING }
-        }
-
-    fun findControllableCall(): TelecomCallHandle? =
-        synchronized(lock) {
-            val all = handles.values.toList()
-            all.firstOrNull { it.state == Call.STATE_ACTIVE }
-                ?: all.firstOrNull { it.state == Call.STATE_RINGING }
-                ?: all.firstOrNull { it.state == Call.STATE_DIALING || it.state == Call.STATE_CONNECTING }
-                ?: all.firstOrNull { it.state == Call.STATE_HOLDING }
-        }
-
-    suspend fun sendDtmf(
+    internal suspend fun sendDtmf(
+        target: BridgeCall,
         digit: Char,
         toneDurationMillis: Long = DTMF_TONE_DURATION_MILLIS,
         interDigitPauseMillis: Long = DTMF_INTER_DIGIT_PAUSE_MILLIS,
         onError: (Throwable) -> Unit = {},
-    ): Boolean {
+    ): ToneResult {
         val normalized = digit.uppercaseChar()
-        if (normalized !in VALID_DTMF_DIGITS) return false
+        if (normalized !in VALID_DTMF_DIGITS) return ToneResult.FAILED
         return dtmfMutex.withLock {
-            val call = findActiveCall() ?: return@withLock false
-            val played = playToneSafely(call, normalized, toneDurationMillis, onError)
-            if (played && interDigitPauseMillis > 0L) {
-                delay(interDigitPauseMillis)
+            val call = resolve(target)
+            when {
+                call == null && allowsLegacyControl() -> ToneResult.USE_AUDIO
+                call == null || call.state != Call.STATE_ACTIVE -> ToneResult.FAILED
+                else -> {
+                    val result = playToneSafely(call, normalized, toneDurationMillis, onError)
+                    if (result != ToneResult.USE_AUDIO && interDigitPauseMillis > 0L) {
+                        delay(interDigitPauseMillis)
+                    }
+                    result
+                }
             }
-            played
         }
     }
 
@@ -148,19 +174,22 @@ constructor() {
         digit: Char,
         toneDurationMillis: Long,
         onError: (Throwable) -> Unit,
-    ): Boolean =
-        runCatching {
-            call.playDtmfTone(digit)
-            try {
-                delay(toneDurationMillis)
-            } finally {
-                runCatching { call.stopDtmfTone() }.onFailure(onError)
-            }
-            true
-        }.onFailure { error ->
-            if (error is CancellationException) throw error
-            onError(error)
-        }.getOrDefault(false)
+    ): ToneResult {
+        val startFailure = runCatching { call.playDtmfTone(digit) }.exceptionOrNull()
+        if (startFailure != null) {
+            if (startFailure is CancellationException || startFailure is Error) throw startFailure
+            onError(startFailure)
+            return ToneResult.USE_AUDIO
+        }
+        val stopped: Boolean
+        try {
+            delay(toneDurationMillis)
+        } finally {
+            stopped = runCatching { call.stopDtmfTone() }.onFailure(onError).isSuccess
+        }
+        // A failed stop must not replay a digit that has already sounded.
+        return if (stopped) ToneResult.SENT else ToneResult.FAILED
+    }
 
     companion object {
         const val DTMF_TONE_DURATION_MILLIS = 160L
@@ -210,7 +239,11 @@ class RenkeiInCallService : InCallService() {
             }
         callbacks[call] = callback
         call.registerCallback(callback)
-        Log.d(TAG, "Tracked Telecom call added: state=${call.details.state}")
+        val hasCreationTime = call.details.creationTimeMillis > 0L
+        Log.d(
+            TAG,
+            "Tracked Telecom call added: state=${call.details.state}, hasCreationTime=$hasCreationTime",
+        )
     }
 
     override fun onCallRemoved(call: Call) {
@@ -227,8 +260,7 @@ class RenkeiInCallService : InCallService() {
     }
 
     private fun clearCallbacks() {
-        val snapshot = synchronized(callbacks) { callbacks.entries.toList() }
-        callbacks.clear()
+        val snapshot = callbacks.drainCallbacks()
         snapshot.forEach { (call, callback) ->
             runCatching { call.unregisterCallback(callback) }
                 .onFailure { Log.d(TAG, "Unable to unregister call callback", it) }
@@ -239,3 +271,8 @@ class RenkeiInCallService : InCallService() {
         const val TAG = "RenkeiInCallService"
     }
 }
+
+internal fun <K, V> MutableMap<K, V>.drainCallbacks(): List<Pair<K, V>> =
+    synchronized(this) {
+        map { it.key to it.value }.also { clear() }
+    }

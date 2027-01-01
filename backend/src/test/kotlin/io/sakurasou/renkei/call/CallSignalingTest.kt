@@ -327,6 +327,15 @@ class CallSignalingTest {
             val active = json.decodeFromString<CallControlMessage>((webWs.incoming.receive() as Frame.Text).readText())
             assertEquals("OFFHOOK", active.state)
 
+            val key = CallControlMessage("dtmf", digit = "#", dtmfId = 7)
+            webWs.send(Frame.Text(json.encodeToString(key)))
+            val command = json.decodeFromString<CallControlMessage>((androidWs.incoming.receive() as Frame.Text).readText())
+            assertEquals(key.copy(dtmfEpoch = 0), command)
+            val result = CallControlMessage("dtmf_result", dtmfId = command.dtmfId, dtmfEpoch = command.dtmfEpoch, reason = "sent")
+            androidWs.send(Frame.Text(json.encodeToString(result)))
+            val ack = json.decodeFromString<CallControlMessage>((webWs.incoming.receive() as Frame.Text).readText())
+            assertEquals(result, ack)
+
             // Bidirectional binary PCM frames
             val rxPcm = byteArrayOf(1, 2, 3, 4, 5, 6)
             androidWs.send(Frame.Binary(fin = true, data = rxPcm))

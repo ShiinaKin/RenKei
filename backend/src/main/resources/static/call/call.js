@@ -76,6 +76,11 @@ let audioConfirmed = false;
 let isEnded = false;
 let keypadOpen = false;
 let dtmfInput = '';
+const DTMF_QUEUE_LIMIT = 8;
+const DTMF_ACK_TIMEOUT_MS = 3000;
+const pendingDigits = [];
+let nextDtmfId = 1;
+let dtmfTimer = null;
 let nextPlayTime = 0;
 let droppedRxFrames = 0;
 let txSeq = 0;
@@ -160,14 +165,19 @@ function packAudioPacket(codecTag, seq, payloadBytes) {
   return out;
 }
 
-function sendControl(payload) {
+function sendControl(payload, onFailure) {
   const raw = JSON.stringify(payload);
-  if (transportKind === 'wt' && wtControlWriter) {
-    wtControlWriter.write(textEncoder.encode(raw + '\n')).catch(() => {});
-    return;
-  }
-  if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(raw);
+  try {
+    if (transportKind === 'wt' && wtControlWriter) {
+      wtControlWriter.write(textEncoder.encode(raw + '\n')).catch(onFailure || (() => {}));
+    } else if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(raw);
+    } else if (onFailure) {
+      onFailure();
+    }
+  } catch (error) {
+    if (!onFailure) throw error;
+    onFailure();
   }
 }
 
@@ -184,6 +194,7 @@ function sendAudioPacket(packetUint8) {
 
 function stopAudio() {
   audioConfirmed = false;
+  clearPendingDigits();
   if (opusEncoder) {
     try { opusEncoder.close(); } catch (_) {}
     opusEncoder = null;
@@ -243,8 +254,9 @@ function clearResumeTimer() {
 }
 
 function updateDtmfDisplay() {
-  if (dtmfDigitsEl) dtmfDigitsEl.textContent = dtmfInput;
-  if (dtmfDisplayEl) dtmfDisplayEl.hidden = isEnded || (!keypadOpen && dtmfInput.length === 0);
+  const display = dtmfInput + (pendingDigits.length ? '…' : '');
+  if (dtmfDigitsEl) dtmfDigitsEl.textContent = display;
+  if (dtmfDisplayEl) dtmfDisplayEl.hidden = isEnded || (!keypadOpen && display.length === 0);
 }
 
 function closeKeypad() {
@@ -596,16 +608,61 @@ async function startWebAudio() {
   updateMetrics();
 }
 
-function sendDtmf(digit) {
-  if (!audioConfirmed || isEnded) return;
-  sendControl({ type: 'dtmf', digit });
-  dtmfInput = (dtmfInput + digit).slice(-128);
+function clearPendingDigits() {
+  if (dtmfTimer !== null) clearTimeout(dtmfTimer);
+  dtmfTimer = null;
+  pendingDigits.length = 0;
   updateDtmfDisplay();
+}
+
+function failDigit(id, message) {
+  if (!pendingDigits.length || pendingDigits[0].id !== id) return;
+  clearPendingDigits();
+  showError(message);
+}
+
+// Keep just one digit in flight. A lost acknowledgement is ambiguous, so never replay it.
+function sendNextDigit() {
+  const key = pendingDigits[0];
+  if (!key || dtmfTimer !== null) return;
+  dtmfTimer = setTimeout(() => failDigit(key.id, '未收到手机按键确认，已停止发送后续按键。'), DTMF_ACK_TIMEOUT_MS);
+  sendControl({ type: 'dtmf', digit: key.digit, dtmfId: key.id },
+    () => failDigit(key.id, '按键发送失败，已取消后续按键。'));
+}
+
+function sendDtmf(digit) {
+  if (!audioConfirmed || isEnded || hangingUp || !/^[0-9*#]$/.test(digit)) return;
+  if (pendingDigits.length >= DTMF_QUEUE_LIMIT) {
+    showError('按键过快，本次按键未加入队列。');
+    return;
+  }
+  if (!pendingDigits.length) showError('');
+  pendingDigits.push({ id: nextDtmfId++, digit });
+  updateDtmfDisplay();
+  sendNextDigit();
+}
+
+function confirmDigit(msg) {
+  const key = pendingDigits[0];
+  if (!key || key.id !== msg.dtmfId) return;
+  if (msg.reason !== 'sent') {
+    failDigit(key.id, msg.reason === 'busy' ? '手机按键队列已满，已取消后续按键。' : '手机未确认按键成功，已取消后续按键。');
+    return;
+  }
+  clearTimeout(dtmfTimer);
+  dtmfTimer = null;
+  pendingDigits.shift();
+  dtmfInput = (dtmfInput + key.digit).slice(-128);
+  updateDtmfDisplay();
+  sendNextDigit();
 }
 
 function handleControlMessage(msg) {
   if (isEnded || (hangingUp && msg.type !== 'ended')) return;
   switch (msg.type) {
+    case 'dtmf_result':
+      confirmDigit(msg);
+      break;
     case 'ready':
       transportReady = true;
       if (msg.callerNumber || msg.callerName) {
@@ -614,6 +671,10 @@ function handleControlMessage(msg) {
       if (msg.codec === 'pcm') activeCodec = 'pcm';
       if (resumeTimer !== null) {
         clearResumeTimer();
+        if (!mediaStream || !audioCtx) {
+          transportLost();
+          return;
+        }
         if (!isAccepted || (msg.state !== 'ACTIVE' && msg.state !== 'CONNECTING')) {
           markEnded('无法恢复原通话');
           return;
@@ -701,6 +762,7 @@ function handleControlMessage(msg) {
         ignored: '已在本机忽略来电',
         rejected: '来电已被拒接',
         remote_hangup: '你已挂断通话',
+        end_failed: '语音桥接已关闭，未能挂断目标电话，请检查手机通话状态',
         expired: '通话会话已过期',
         answered_locally: '已在手机上接听',
         too_many_pages: '此设备打开的页面过多，请先关闭其他页面',
@@ -717,11 +779,14 @@ async function connectWebTransport() {
     return false;
   }
   let candidate = null;
+  let connectTimer;
   try {
     candidate = new WebTransport(session.wtUrl);
     await Promise.race([
       candidate.ready,
-      new Promise((_, reject) => setTimeout(() => reject(new Error('WebTransport timeout')), WT_CONNECT_TIMEOUT_MS)),
+      new Promise((_, reject) => {
+        connectTimer = setTimeout(() => reject(new Error('WebTransport timeout')), WT_CONNECT_TIMEOUT_MS);
+      }),
     ]);
     if (isEnded) { candidate.close(); return true; }
 
@@ -796,7 +861,9 @@ async function connectWebTransport() {
     // reader. Let it handle "ended" first, with a bound for stalled reads.
     function sessionClosed() {
       if (candidate !== wt || isEnded) return;
-      if (isAccepted) stopAudio();
+      // During resume the new audio graph is already live. A failed WT handshake
+      // still needs it for WSS. Only a confirmed transport owns that graph.
+      if (isAccepted && (transportReady || resumeTimer === null)) stopAudio();
       drainTimer = setTimeout(disconnected, WT_CONTROL_DRAIN_MS);
     }
     candidate.closed.then(sessionClosed, sessionClosed);
@@ -821,6 +888,8 @@ async function connectWebTransport() {
     }
     closeTransport();
     return false;
+  } finally {
+    if (connectTimer !== undefined) clearTimeout(connectTimer);
   }
 }
 

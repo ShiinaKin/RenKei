@@ -25,9 +25,14 @@ internal class NettyRawQuicPeer(
     override val transportName: String = "quic"
 
     override fun sendControl(text: String) {
-        if (!controlStream.isActive) return
+        trySendControl(text)
+    }
+
+    override fun trySendControl(text: String): Boolean {
+        if (!controlStream.isActive) return false
         val bytes = (text + "\n").toByteArray(Charsets.UTF_8)
-        controlStream.writeAndFlush(Unpooled.wrappedBuffer(bytes))
+        val write = controlStream.writeAndFlush(Unpooled.wrappedBuffer(bytes))
+        return !write.isDone || write.isSuccess
     }
 
     override fun sendAudio(bytes: ByteArray) {

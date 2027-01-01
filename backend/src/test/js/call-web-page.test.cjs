@@ -556,6 +556,13 @@ test('DTMF keypad displays entered digits independently without overwriting stat
     assert.equal(run('dtmfDigitsEl.textContent'), '');
 
     run("sendDtmf('1'); sendDtmf('0'); sendDtmf('*'); sendDtmf('#')");
+    assert.equal(frames.filter(f => f.type === 'dtmf').length, 1);
+    assert.equal(run('dtmfDigitsEl.textContent'), '…');
+    for (const digit of '10*#') {
+      const key = frames.at(-1);
+      assert.equal(key.digit, digit);
+      control({ type: 'dtmf_result', dtmfId: key.dtmfId, reason: 'sent' });
+    }
     assert.deepEqual(
       frames.filter(f => f.type === 'dtmf').map(f => f.digit),
       ['1', '0', '*', '#'],
@@ -571,6 +578,90 @@ test('DTMF keypad displays entered digits independently without overwriting stat
 
     run("markEnded('remote_hangup')");
     assert.equal(run('dtmfDisplayEl.hidden'), true);
+  } finally {
+    run("markEnded('test')");
+  }
+});
+
+test('WT closes after resuming the microphone but before ready, WSS retains audio', async () => {
+  const { run, control, sockets, browser, stops } = openPage();
+  let closeSession;
+  const writer = { async write() {}, async close() {}, releaseLock() {} };
+  const readable = { getReader: () => ({ read: () => new Promise(() => {}) }) };
+  browser.WebTransport = class {
+    ready = Promise.resolve();
+    closed = new Promise(resolve => { closeSession = resolve; });
+    datagrams = { readable, writable: { getWriter: () => writer } };
+    async createBidirectionalStream() {
+      return { readable, writable: { getWriter: () => writer } };
+    }
+    close() { closeSession(); }
+  };
+  try {
+    run("session.wtUrl = 'https://example.test/wt'");
+    await run('acceptBtn.onclick()');
+    control({ type: 'state', state: 'OFFHOOK' });
+    sockets[0].onclose();
+    await run('acceptBtn.onclick()');
+    const mic = run('mediaStream');
+    const ctx = run('audioCtx');
+    assert.ok(mic && ctx);
+    closeSession();
+    await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setTimeout(resolve, run('WT_CONTROL_DRAIN_MS') + 50));
+    sockets[1].onopen();
+    control({ type: 'ready', state: 'ACTIVE', codec: 'pcm' });
+    assert.equal(run('audioConfirmed'), true);
+    assert.equal(run('transportKind'), 'ws');
+    assert.equal(run('mediaStream'), mic);
+    assert.equal(run('audioCtx'), ctx);
+    assert.equal(stops(), 1);
+  } finally {
+    run("markEnded('test')");
+  }
+});
+
+test('DTMF rejects overflow, ignores stale replies and drops the backlog on failure', async () => {
+  const { run, control, frames } = openPage();
+  try {
+    await run('acceptBtn.onclick()');
+    control({ type: 'state', state: 'OFFHOOK' });
+    run("for (let i = 0; i <= DTMF_QUEUE_LIMIT; i++) sendDtmf('3')");
+    assert.match(run('errorText.textContent'), /过快/);
+    assert.equal(run('pendingDigits.length === DTMF_QUEUE_LIMIT'), true);
+    const id = frames.at(-1).dtmfId;
+    control({ type: 'dtmf_result', dtmfId: id + 1, reason: 'sent' });
+    assert.equal(run('dtmfInput'), '');
+    control({ type: 'dtmf_result', dtmfId: id, reason: 'busy' });
+    assert.match(run('errorText.textContent'), /队列已满/);
+    assert.equal(run('pendingDigits.length'), 0);
+    assert.equal(frames.filter(f => f.type === 'dtmf').length, 1);
+    run("sendDtmf('#')");
+    control({ type: 'dtmf_result', dtmfId: id, reason: 'sent' });
+    assert.equal(run('dtmfInput'), '');
+    control({ type: 'dtmf_result', dtmfId: frames.at(-1).dtmfId, reason: 'sent' });
+    assert.equal(run('dtmfInput'), '#');
+  } finally {
+    run("markEnded('test')");
+  }
+});
+
+test('DTMF timeout and closed socket never report a digit as sent or replay it', async () => {
+  const { run, browser, control, sockets, frames } = openPage();
+  try {
+    await run('acceptBtn.onclick()');
+    control({ type: 'state', state: 'OFFHOOK' });
+    let timeout;
+    browser.setTimeout = fn => { timeout = fn; return 1; };
+    run("sendDtmf('8'); sendDtmf('9')");
+    timeout();
+    assert.equal(run('pendingDigits.length'), 0);
+    assert.match(run('errorText.textContent'), /未收到/);
+    sockets[0].close();
+    run("sendDtmf('0')");
+    assert.match(run('errorText.textContent'), /发送失败/);
+    assert.equal(run('dtmfInput'), '');
+    assert.equal(frames.filter(f => f.type === 'dtmf').length, 1);
   } finally {
     run("markEnded('test')");
   }

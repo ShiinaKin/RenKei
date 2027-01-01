@@ -20,6 +20,11 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.slf4j.LoggerFactory
 
+private val json = Json {
+    ignoreUnknownKeys = true
+    explicitNulls = false
+}
+
 data class CreatedCallSession(
     val sessionId: String,
     val sampleRate: Int,
@@ -36,11 +41,6 @@ class CallSessionManager(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val random = SecureRandom()
     private val sessions = ConcurrentHashMap<String, CallSessionRecord>()
-    private val json =
-        Json {
-            ignoreUnknownKeys = true
-            explicitNulls = false
-        }
 
     init {
         scope.launch {
@@ -159,6 +159,7 @@ class CallSessionManager(
             }
             record.androidPeer?.let { previous -> scope.launch { previous.closeQuietly() } }
             record.androidPeer = peer
+            if (record.dtmfEpoch > 0L) peer.sendControl(record.dtmfResetFrame())
             if (record.activePeer != null || record.candidates.isNotEmpty()) {
                 peer.sendControl(peerFrame(record.activePeer ?: record.candidates.keys.first()))
                 record.webPeers().forEach { it.sendControl(peerFrame(peer)) }
@@ -263,6 +264,13 @@ class CallSessionManager(
         val end = record.mutex.withLock {
             if (!record.live(clock())) return
             when (message.type) {
+                "dtmf_result" -> {
+                    // No acknowledgement goes to a transfer candidate or a replacement browser.
+                    if (record.state == CallSessionState.ACTIVE && message.dtmfEpoch == record.dtmfEpoch) {
+                        record.activePeer?.sendControl(rawText)
+                    }
+                    return
+                }
                 "ended" -> return@withLock message.reason ?: "android_ended"
                 "state" -> {
                     if (message.state == "IDLE") return@withLock message.detail ?: "call_ended"
@@ -325,7 +333,7 @@ class CallSessionManager(
                         record.androidPeer?.sendControl(rawText)
                     }
                 }
-                "dtmf" -> if (record.state == CallSessionState.ACTIVE) record.androidPeer?.sendControl(rawText)
+                "dtmf" -> forwardDtmf(record, peer, message)
                 "offer_transfer" -> if (record.state == CallSessionState.ACTIVE) {
                     record.transferUntil = now + TRANSFER_MILLIS
                     peer.sendControl(json.encodeToString(CallControlMessage(type = "transfer", connected = true)))
@@ -333,6 +341,24 @@ class CallSessionManager(
                 "cancel_transfer" -> cancelTransfer(record)
             }
         }
+    }
+
+    private fun forwardDtmf(record: CallSessionRecord, peer: CallPeerTransport, message: CallControlMessage) {
+        val digit = message.digit?.singleOrNull()
+        val failure = when {
+            record.state != CallSessionState.ACTIVE -> "inactive"
+            digit == null || digit !in "0123456789*#" -> "invalid"
+            else -> {
+                val command = CallControlMessage(
+                    type = "dtmf", digit = digit.toString(), dtmfId = message.dtmfId, dtmfEpoch = record.dtmfEpoch,
+                )
+                if (record.androidPeer?.trySendControl(json.encodeToString(command)) == true) return
+                "unavailable"
+            }
+        }
+        peer.sendControl(json.encodeToString(CallControlMessage(
+            type = "dtmf_result", dtmfId = message.dtmfId, reason = failure,
+        )))
     }
 
     private fun accept(
@@ -474,6 +500,8 @@ private class CallSessionRecord(
     val candidates = ConcurrentHashMap<CallPeerTransport, BrowserTicket>()
     var owner: BrowserTicket? = null
     var pendingAccept: String? = null
+    var dtmfEpoch = 0L
+        private set
     var codec = CallForwardingConfig.DEFAULT_CODEC
     @Volatile var state = CallSessionState.RINGING
     @Volatile var resumeUntil = 0L
@@ -507,8 +535,16 @@ private class CallSessionRecord(
     private var lastSequence: Int? = null
     private var offset: Int? = null
 
+    fun dtmfResetFrame() = json.encodeToString(CallControlMessage(type = "dtmf_reset", dtmfEpoch = dtmfEpoch))
+
     @Synchronized
     fun switchPeer(peer: CallPeerTransport?) {
+        // The first owner starts at zero. Invalidate pending keys immediately when
+        // the owner leaves, even while the call remains open for reconnection.
+        if (activePeer != null && activePeer !== peer) {
+            dtmfEpoch++
+            androidPeer?.sendControl(dtmfResetFrame())
+        }
         activePeer = peer
         offset = null
     }

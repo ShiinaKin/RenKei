@@ -127,10 +127,9 @@ constructor(
         }
     }
 
-    fun injectDtmf(digit: Char) {
-        if (!running.get()) return
+    fun injectDtmf(digit: Char): Boolean {
         val tonePcm = PcmAudioUtils.generateDtmfPcm16k(digit)
-        if (tonePcm.isEmpty()) return
+        if (!running.get() || tonePcm.isEmpty()) return false
         val silenceTail = PcmAudioUtils.generateSilencePcm16k(DTMF_SILENCE_TAIL_MILLIS)
         dtmfSuppressUntilNano.set(
             System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(DTMF_MIC_SUPPRESS_MILLIS),
@@ -139,6 +138,12 @@ constructor(
         PcmAudioUtils.splitPcmFrames(tonePcm + silenceTail).forEach { frame ->
             enqueueTxItem(TxAudioItem.RawPcm16k(frame))
         }
+        return true
+    }
+
+    fun clearDtmf() {
+        dtmfSuppressUntilNano.set(0L)
+        txQueue.removeIf { it is TxAudioItem.RawPcm16k }
     }
 
     fun stop() {

@@ -16,6 +16,11 @@ interface CallPeerTransport {
 
     fun sendControl(text: String)
 
+    fun trySendControl(text: String): Boolean {
+        sendControl(text)
+        return true
+    }
+
     fun sendAudio(bytes: ByteArray)
 
     suspend fun sendControlAndClose(
@@ -64,8 +69,10 @@ class WebSocketPeerTransport(
         }
 
     override fun sendControl(text: String) {
-        controlChannel.trySend(text)
+        trySendControl(text)
     }
+
+    override fun trySendControl(text: String): Boolean = controlChannel.trySend(text).isSuccess
 
     override fun sendAudio(bytes: ByteArray) {
         audioChannel.trySend(bytes)

@@ -60,6 +60,8 @@ data class CallControlMessage(
     val connected: Boolean? = null,
     val detail: String? = null,
     val digit: String? = null,
+    val dtmfId: Long? = null,
+    val dtmfEpoch: Long? = null,
     val reason: String? = null,
     val message: String? = null,
 )

@@ -384,6 +384,19 @@ class CallQuicServerTest {
                 val active = json.decodeFromString<CallControlMessage>(assertNotNull(webControls.poll(5, TimeUnit.SECONDS)))
                 assertEquals("OFFHOOK", active.state)
 
+                val key = CallControlMessage("dtmf", digit = "*", dtmfId = 8)
+                wtControlStream.writeAndFlush(
+                    Unpooled.copiedBuffer(json.encodeToString(key) + "\n", Charsets.UTF_8),
+                ).sync()
+                val command = json.decodeFromString<CallControlMessage>(assertNotNull(androidControls.poll(5, TimeUnit.SECONDS)))
+                assertEquals(key.copy(dtmfEpoch = 0), command)
+                val result = CallControlMessage("dtmf_result", dtmfId = command.dtmfId, dtmfEpoch = command.dtmfEpoch, reason = "busy")
+                androidStream.writeAndFlush(
+                    Unpooled.copiedBuffer(json.encodeToString(result) + "\n", Charsets.UTF_8),
+                ).sync()
+                val ack = json.decodeFromString<CallControlMessage>(assertNotNull(webControls.poll(5, TimeUnit.SECONDS)))
+                assertEquals(result, ack)
+
                 // Bidirectional Opus datagrams: Android -> WebTransport
                 val rxOpusPacket = byteArrayOf(0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x78, 0x11, 0x22, 0x33)
                 androidQuic.writeAndFlush(Unpooled.wrappedBuffer(rxOpusPacket)).sync()

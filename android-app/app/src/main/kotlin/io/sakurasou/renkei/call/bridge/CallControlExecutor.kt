@@ -22,20 +22,25 @@ constructor(
     private val rootShell: RootShell,
     private val activeCallRegistry: ActiveCallRegistry,
 ) {
+    internal suspend fun acceptCall(target: BridgeCall): Boolean {
+        val call = activeCallRegistry.resolve(target)
+        return when {
+            call == null -> allowsLegacyControl(target) && acceptLegacyCall()
+            call.state != Call.STATE_RINGING -> false
+            else -> runCatching { call.answer(VideoProfile.STATE_AUDIO_ONLY) }
+                .onFailure { Log.w(TAG, "Unable to answer the selected call", it) }.isSuccess
+        }
+    }
+
+    private fun allowsLegacyControl(target: BridgeCall): Boolean {
+        val allowed = activeCallRegistry.allowsLegacyControl()
+        Log.w(TAG, "No matching Telecom call, legacyAllowed=$allowed, hasCreationTime=${target.createdAt > 0L}")
+        return allowed
+    }
+
     @Suppress("DEPRECATION")
     @SuppressLint("MissingPermission")
-    suspend fun acceptCall(): Boolean {
-        val inCallAccepted =
-            activeCallRegistry.findRingingCall()?.let { call ->
-                runCatching {
-                    call.answer(VideoProfile.STATE_AUDIO_ONLY)
-                    true
-                }.onFailure { error ->
-                    Log.w(TAG, "InCallService call.answer failed, falling back to TelecomManager", error)
-                }.getOrDefault(false)
-            } ?: false
-        if (inCallAccepted) return true
-
+    private suspend fun acceptLegacyCall(): Boolean {
         val telecom = context.getSystemService(TelecomManager::class.java)
         val nativeAccepted =
             if (hasAnswerPermission()) {
@@ -55,24 +60,15 @@ constructor(
         }
     }
 
+    internal suspend fun endCall(target: BridgeCall, reject: Boolean): Boolean {
+        return runCatching { activeCallRegistry.endSelectedCall(target, reject) }
+            .onFailure { Log.w(TAG, "Unable to end the selected call", it) }
+            .getOrDefault(false) ?: (allowsLegacyControl(target) && endLegacyCall())
+    }
+
     @Suppress("DEPRECATION")
     @SuppressLint("MissingPermission")
-    suspend fun endCall(): Boolean {
-        val inCallEnded =
-            activeCallRegistry.findControllableCall()?.let { call ->
-                runCatching {
-                    if (call.state == Call.STATE_RINGING) {
-                        call.reject(false, null)
-                    } else {
-                        call.disconnect()
-                    }
-                    true
-                }.onFailure { error ->
-                    Log.w(TAG, "InCallService call end failed, falling back to TelecomManager", error)
-                }.getOrDefault(false)
-            } ?: false
-        if (inCallEnded) return true
-
+    private suspend fun endLegacyCall(): Boolean {
         val telecom = context.getSystemService(TelecomManager::class.java)
         val nativeEnded =
             if (hasAnswerPermission()) {
@@ -90,9 +86,9 @@ constructor(
         }
     }
 
-    suspend fun sendDtmf(digit: Char): Boolean =
-        activeCallRegistry.sendDtmf(digit) { error ->
-            Log.w(TAG, "Telecom DTMF error, will fall back to in-band audio if needed", error)
+    internal suspend fun sendDtmf(target: BridgeCall, digit: Char): ToneResult =
+        activeCallRegistry.sendDtmf(target, digit) { error ->
+            Log.w(TAG, "Telecom DTMF error", error)
         }
 
     private fun hasAnswerPermission(): Boolean =
@@ -101,5 +97,30 @@ constructor(
 
     private companion object {
         const val TAG = "CallControlExecutor"
+    }
+}
+
+// null means there is no native result. Only then may the executor consider legacy control.
+internal fun ActiveCallRegistry.endSelectedCall(target: BridgeCall, reject: Boolean): Boolean? {
+    val call = resolve(target)
+    return when {
+        call != null -> call.endSelectedCall(reject)
+        target.selected?.removed == true -> true
+        else -> null
+    }
+}
+
+internal fun TelecomCallHandle.endSelectedCall(reject: Boolean): Boolean {
+    return when (state) {
+        Call.STATE_DISCONNECTING, Call.STATE_DISCONNECTED -> true
+        Call.STATE_RINGING -> {
+            this.reject(false, null)
+            true
+        }
+        Call.STATE_CONNECTING, Call.STATE_ACTIVE, Call.STATE_HOLDING -> {
+            if (!reject) disconnect()
+            !reject
+        }
+        else -> false
     }
 }
