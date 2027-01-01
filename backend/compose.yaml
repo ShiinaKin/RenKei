@@ -7,25 +7,45 @@ services:
     container_name: renkei-backend
     restart: unless-stopped
     ports:
-      - "8080:8080"
+      - "${HTTP_PORT:-8080}:8080"
+      - "${CALL_QUIC_PORT:-8443}:${CALL_QUIC_PORT:-8443}/udp"
     environment:
-      DATABASE_URL: jdbc:sqlite:/app/data/renkei.db
-      BASIC_AUTH_USERNAME: admin
-      BASIC_AUTH_PASSWORD: 123456
-      JWT_SECRET: 123
-      JWT_ISSUER: renkei
-      JWT_AUDIENCE: renkei
-      JWT_REALM: renkei
-      BARK_ENABLED: true
-      BARK_BASE_URL: https://0.0.0.0:8081
-      BARK_TITLE: RenKei
-      BARK_GROUP: renkei
-      BARK_TIMEOUT_MILLIS: 10000
-      BARK_PUBLIC_BASE_URL: https://0.0.0.0:8080
-      BARK_ENCRYPTION_KEY: 12345678901234567890
-      BARK_MESSAGE_LINK_TTL_SECONDS: 600
+      JAVA_OPTS: ${JAVA_OPTS:--Xms128m -Xmx512m}
+      DATABASE_DRIVER: ${DATABASE_DRIVER:-org.sqlite.JDBC}
+      DATABASE_URL: ${DATABASE_URL:-jdbc:sqlite:/app/data/renkei.db}
+      DATABASE_USERNAME: ${DATABASE_USERNAME:-}
+      DATABASE_PASSWORD: ${DATABASE_PASSWORD:-}
+      BASIC_AUTH_USERNAME: ${BASIC_AUTH_USERNAME:-admin}
+      BASIC_AUTH_PASSWORD: ${BASIC_AUTH_PASSWORD:-change-me-strong-password}
+      JWT_SECRET: ${JWT_SECRET:-change-me-generate-with-openssl-rand-base64-32}
+      JWT_ISSUER: ${JWT_ISSUER:-renkei}
+      JWT_AUDIENCE: ${JWT_AUDIENCE:-renkei}
+      JWT_REALM: ${JWT_REALM:-renkei}
+      BARK_ENABLED: ${BARK_ENABLED:-false}
+      BARK_BASE_URL: ${BARK_BASE_URL:-https://api.day.app}
+      BARK_PUBLIC_BASE_URL: ${BARK_PUBLIC_BASE_URL:-}
+      BARK_TITLE: ${BARK_TITLE:-RenKei}
+      BARK_GROUP: ${BARK_GROUP:-RenKei}
+      BARK_SMS_GROUP: ${BARK_SMS_GROUP:-}
+      BARK_CALL_GROUP: ${BARK_CALL_GROUP:-}
+      BARK_ICON: ${BARK_ICON:-}
+      BARK_SMS_ICON: ${BARK_SMS_ICON:-}
+      BARK_CALL_ICON: ${BARK_CALL_ICON:-}
+      BARK_ENCRYPTION_KEY: ${BARK_ENCRYPTION_KEY:-}
+      BARK_TIMEOUT_MILLIS: ${BARK_TIMEOUT_MILLIS:-10000}
+      BARK_MESSAGE_LINK_TTL_SECONDS: ${BARK_MESSAGE_LINK_TTL_SECONDS:-600}
+      CALL_RINGING_TTL_SECONDS: ${CALL_RINGING_TTL_SECONDS:-120}
+      CALL_ACTIVE_TTL_SECONDS: ${CALL_ACTIVE_TTL_SECONDS:-7200}
+      CALL_QUIC_ENABLED: ${CALL_QUIC_ENABLED:-false}
+      CALL_QUIC_HOST: ${CALL_QUIC_HOST:-0.0.0.0}
+      CALL_QUIC_PORT: ${CALL_QUIC_PORT:-8443}
+      CALL_QUIC_PUBLIC_URL: ${CALL_QUIC_PUBLIC_URL:-}
+      CALL_QUIC_CERT_PATH: ${CALL_QUIC_CERT_PATH:-/app/certs/fullchain.pem}
+      CALL_QUIC_KEY_PATH: ${CALL_QUIC_KEY_PATH:-/app/certs/privkey.pem}
     volumes:
       - renkei-data:/app/data
+      # Uncomment when CALL_QUIC_ENABLED=true (for Certbot symlinks, mount /etc/letsencrypt:/etc/letsencrypt:ro)
+      # - ${CALL_QUIC_CERT_DIR:-./certs}:/app/certs:ro
 
 volumes:
   renkei-data:

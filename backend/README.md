@@ -33,9 +33,11 @@ docker run --rm \
 
 Dockerfile 使用 `eclipse-temurin:25-jdk` 编译 Fat JAR（已内置 `linux-x86_64`、`linux-aarch_64` 与 `osx-aarch_64` 的 Netty Quiche 原生库），并在 `eclipse-temurin:25-jre` 中运行；敏感配置均在运行时通过环境变量注入，`.env` 已排除在构建上下文之外。
 
-也可使用 Docker Compose：
+也可使用 Docker Compose（[`compose.yaml`](compose.yaml) 所有参数均带默认值，会自动读取同目录 `.env`）：
 
 ```shell
+cp .env.example .env
+# 编辑 .env 填入鉴权密钥、Bark 配置及可选 QUIC 配置
 docker compose up -d --build
 docker compose logs -f backend
 docker compose down
@@ -54,8 +56,7 @@ Android 宿主机 -> POST /message/send -> 订阅关系查询
 
 - **端到端加密**：推送内容（含 `title`、`body`、`group`、`icon`、`url` 等字段）先序列化为 JSON，再使用 **AES-256-GCM**（每次推送生成全新 12 字符随机 IV）加密为 `ciphertext`，Bark 服务端与 APNs 无法读取明文。
 - **长消息一次性阅读页**：UTF-8 编码超过 2 KiB 的消息自动下发短预览 + 一次性阅读链接（`/notification-message#<token>`）。256-bit 令牌仅放在 URL Fragment 中不随页面请求上报，服务端仅保存其 SHA-256 摘要，默认 10 分钟后过期，首次兑换即失效。
-- **消息去重**：Bark 通知 ID 由 RenKei 消息 ID 派生，重试推送会更新同一条通知而不会重复堆叠。
-- **自动重试**：传输错误及临时状态码（`429`、`5xx`）最多指数退避重试 3 次，日志中不泄露 `device_key`。
+- **消息去重与事务型 Outbox 重试**：支持客户端 `eventId` 幂等去重；通知任务在消息入库同一事务中持久化至 `notification_outbox`（带 120 秒租约崩溃恢复），对传输错误及临时状态码（`429`、`5xx`）最多指数退避重试 6 次，且日志中不泄露 `device_key`。
 
 ### 短信与通话独立分组及图标
 
@@ -129,6 +130,30 @@ openssl rand -base64 24
 3. iPhone 点击通知在 Safari 打开 `/call`（若启用 QUIC，响应 CSP `connect-src` 自动放行 `CALL_QUIC_PUBLIC_URL` Origin），前端调用 `POST /call/redeem` 兑换临时 `wsToken` 与可选 `wtUrl`，优先建立 **HTTP/3 WebTransport（ALPN `h3`，Extended CONNECT `/call/wt/web/{sessionId}`）**，3.5 秒内未就绪或旧版浏览器不支持时自动回退至 `WSS /call/ws/web/{sessionId}`。
 4. 音频统一采用 6 字节帧头 `[codecTag(0x01=Opus | 0x02=PCM16), flags(0), uint32 seq BE, payload]`：优先协商 **Opus（48 kHz 单声道 24 kbps VoIP，20 ms 帧）**，浏览器或设备不支持时自动回退 16 kHz Int16LE PCM，并基于无符号序号窗口丢弃乱序/过时 UDP 包。
 
+### 启用 QUIC / WebTransport 配置指南
+
+**Android 端与 Safari 端无需任何额外配置**；服务端开启后会自动在信令响应中下发 `quicUrl` / `wtUrl`，两端优先走 QUIC/WebTransport，连不上或旧版浏览器不支持时自动回退 WSS。
+
+服务端按以下 4 步启用：
+
+1. **DNS 直连子域名（不可套代理）**：添加一条指向源站 IP 的 A/AAAA 记录（例如 `wt.example.com`）。若使用 Cloudflare，该记录必须设为**灰云（DNS Only）**（原主域名可继续走橙云 + Nginx 负责 HTTPS 页面与 WSS 回退，Nginx 无需改动）。
+2. **准备公网受信任 TLS 证书与私钥**：
+   - `CALL_QUIC_CERT_PATH` 需为包含中间证书的完整 PEM 证书链（如 `fullchain.pem`），域名需覆盖 `CALL_QUIC_PUBLIC_URL`（已有 `*.example.com` 泛域名完整链可直接复用，禁止自签证书）。
+   - `CALL_QUIC_KEY_PATH` 需为无密码保护的 PEM 私钥（建议 PKCS#8）。
+   - 若证书由 Certbot 管理（`/etc/letsencrypt/live/...` 为软链接），请挂载整个 `/etc/letsencrypt:/etc/letsencrypt:ro` 避免容器内断链。
+3. **放行 UDP 端口并挂载证书卷**：在云主机安全组与本机防火墙放行 `8443/udp`，并在 [`compose.yaml`](compose.yaml) 中取消注释 `${CALL_QUIC_CERT_DIR:-./certs}:/app/certs:ro` 卷挂载（已预置 `${CALL_QUIC_PORT:-8443}:${CALL_QUIC_PORT:-8443}/udp` 映射）。
+4. **开启环境变量**：复制 [`.env.example`](.env.example) 为 `.env`，修改以下配置后执行 `docker compose up -d`：
+   ```env
+   CALL_QUIC_ENABLED=true
+   CALL_QUIC_HOST=0.0.0.0
+   CALL_QUIC_PORT=8443
+   CALL_QUIC_PUBLIC_URL=https://wt.example.com:8443
+   CALL_QUIC_CERT_DIR=/path/to/certs
+   CALL_QUIC_CERT_PATH=/app/certs/fullchain.pem
+   CALL_QUIC_KEY_PATH=/app/certs/privkey.pem
+   ```
+5. **验收**：启动日志出现 `Netty 4.2 QUIC/WebTransport server listening on udp://0.0.0.0:8443 (ALPN: h3, renkei-quic)` 与 `callQuicEnabled=true`，发起语音自测后 Android 卡片与 Safari 页面均显示 `QUIC · Opus 48k`。
+
 ---
 
 ## 主要 API 速览
@@ -147,4 +172,4 @@ openssl rand -base64 24
 - `POST /message/send`、`POST /message/send-test`、`GET /message/{message_id}` — 加密消息上报、校验与读取（`MessageRequest` 支持可选 `category`: `SMS` / `CALL` / `TEST`）
 - `PUT /notification-target/bark`、`DELETE /notification-target/bark` — 绑定 / 解绑 iOS 设备的 Bark `deviceKey`
 - `POST /subscription/{publisher_device_id}`、`DELETE /subscription/{publisher_device_id}` — 订阅 / 取消订阅发布端设备（幂等）
-- `POST /call/sessions`、`POST /call/sessions/{sessionId}/ended`、`WS /call/ws/android/{sessionId}` — Android 端创建/结束语音通话会话与 PCM 中继
+- `POST /call/sessions`、`POST /call/sessions/{sessionId}/ended`、`WS /call/ws/android/{sessionId}` — Android 端创建/结束语音通话会话与 Opus/PCM 中继
