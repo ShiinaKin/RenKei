@@ -44,7 +44,8 @@ internal object NotificationOutbox : LongIdTable("notification_outbox") {
             it[attempts] = attempt
         }
         if (claimed != 1) return null
-        return Delivery(key.value, row[message].value, row[subscriber], row[category]?.let(MessageCategory::valueOf), attempt)
+        val parsedCategory = row[category]?.let { raw -> MessageCategory.entries.firstOrNull { it.name == raw } }
+        return Delivery(key.value, row[message].value, row[subscriber], parsedCategory, attempt)
     }
 
     fun finish(job: Delivery, result: Outcome, now: Long) {

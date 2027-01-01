@@ -1,22 +1,48 @@
 package io.sakurasou.renkei.model.dao.message
 
 import io.sakurasou.renkei.controller.request.MessageCategory
-import io.sakurasou.renkei.model.dao.relation.SubcribeRelation
-import io.sakurasou.renkei.model.entity.device.DevicePlatform
-import org.jetbrains.exposed.v1.core.and
-import org.jetbrains.exposed.v1.core.JoinType
-import org.jetbrains.exposed.v1.jdbc.insert
-import org.jetbrains.exposed.v1.jdbc.select
 import io.sakurasou.renkei.db.DatabaseSingleton
 import io.sakurasou.renkei.model.dao.device.Devices
+import io.sakurasou.renkei.model.dao.relation.SubcribeRelation
+import io.sakurasou.renkei.model.entity.device.DevicePlatform
 import io.sakurasou.renkei.model.entity.message.Message
+import java.sql.SQLException
+import org.jetbrains.exposed.v1.core.JoinType
+import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.insertAndGetId
+import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.selectAll
 
 class MessageDAOImpl : MessageDAO {
-    override suspend fun saveMessage(message: Message, eventId: String?, category: MessageCategory?): Long =
-        DatabaseSingleton.dbQuery { storeMessage(message, eventId, category) }
+    override suspend fun saveMessage(
+        message: Message,
+        eventId: String?,
+        category: MessageCategory?,
+    ): Long =
+        try {
+            DatabaseSingleton.dbQuery { storeMessage(message, eventId, category) }
+        } catch (error: RuntimeException) {
+            if (eventId != null && error.hasSqlCause()) {
+                DatabaseSingleton.dbQuery { findMessageIdByEventId(message.deviceUniqueID, eventId) }
+                    ?: throw error
+            } else {
+                throw error
+            }
+        }
+
+    internal fun findMessageIdByEventId(
+        deviceUniqueID: String,
+        eventId: String,
+    ): Long? =
+        Messages
+            .innerJoin(Devices)
+            .select(Messages.id)
+            .where { (Devices.uniqueID eq deviceUniqueID) and (Messages.eventId eq eventId) }
+            .singleOrNull()
+            ?.get(Messages.id)
+            ?.value
 
     internal fun storeMessage(message: Message, eventId: String?, category: MessageCategory?): Long {
         val deviceID =
@@ -79,3 +105,6 @@ class MessageDAOImpl : MessageDAO {
                 }
         }
 }
+
+private fun Throwable.hasSqlCause(): Boolean =
+    generateSequence(this) { it.cause }.any { it is SQLException }

@@ -63,4 +63,33 @@ class NotificationOutboxTest {
             assertEquals(3L, Messages.selectAll().count())
         }
     }
+
+    @Test
+    fun unknownOutboxCategoryDoesNotPoisonQueueAndEventLookupFindsExistingRow() {
+        val url = "jdbc:sqlite:" + createTempDirectory("renkei-outbox-poison").resolve("test.db")
+        val database = Database.connect(url, driver = "org.sqlite.JDBC")
+        DatabaseInit.init(database)
+        val dao = MessageDAOImpl()
+        val payload = Message(deviceUniqueID = "phone", title = "test", previewContent = "a", content = "a", timestamp = 1)
+        transaction(database) {
+            for (device in listOf("phone", "ios")) {
+                Devices.insert {
+                    it[uniqueID] = device
+                    it[name] = device
+                    it[publicKey] = "test"
+                    it[platform] = if (device == "phone") "ANDROID" else "IOS"
+                }
+            }
+            val msgId = dao.storeMessage(payload, "evt-123", null)
+            assertEquals(msgId, dao.findMessageIdByEventId("phone", "evt-123"))
+            NotificationOutbox.insert {
+                it[NotificationOutbox.message] = msgId
+                it[subscriber] = "ios"
+                it[NotificationOutbox.category] = "FUTURE_UNKNOWN"
+            }
+            val claimed = assertNotNull(NotificationOutbox.claim(0))
+            assertEquals(msgId, claimed.messageId)
+            assertNull(claimed.category)
+        }
+    }
 }
