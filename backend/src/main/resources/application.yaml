@@ -41,3 +41,10 @@ bark:
 call:
   ringingTtlSeconds: "$CALL_RINGING_TTL_SECONDS:120"
   activeTtlSeconds: "$CALL_ACTIVE_TTL_SECONDS:7200"
+  quic:
+    enabled: "$CALL_QUIC_ENABLED:false"
+    host: "$CALL_QUIC_HOST:0.0.0.0"
+    port: "$CALL_QUIC_PORT:8443"
+    publicUrl: "$CALL_QUIC_PUBLIC_URL:"
+    certPath: "$CALL_QUIC_CERT_PATH:"
+    keyPath: "$CALL_QUIC_KEY_PATH:"

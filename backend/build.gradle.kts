@@ -47,10 +47,16 @@ dependencies {
     implementation(libs.sqlite)
 
     implementation(libs.logback.classic)
+    implementation(libs.netty.codec.http3)
+    implementation(libs.netty.codec.native.quic)
+    runtimeOnly("io.netty:netty-codec-native-quic:${libs.versions.netty.get()}:linux-x86_64")
+    runtimeOnly("io.netty:netty-codec-native-quic:${libs.versions.netty.get()}:linux-aarch_64")
+    runtimeOnly("io.netty:netty-codec-native-quic:${libs.versions.netty.get()}:osx-aarch_64")
     implementation(libs.ucasoft.ktorSimpleCache)
     implementation(libs.ucasoft.ktorSimpleMemoryCache)
 
     testImplementation(kotlin("test"))
+    testImplementation(libs.netty.pkitesting)
     testImplementation(ktorLibs.client.mock)
     testImplementation(ktorLibs.client.websockets)
     testImplementation(ktorLibs.server.testHost)

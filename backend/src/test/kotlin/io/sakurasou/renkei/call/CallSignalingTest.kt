@@ -28,6 +28,8 @@ import io.ktor.websocket.close
 import io.ktor.websocket.readBytes
 import io.ktor.websocket.readText
 import io.sakurasou.renkei.config.BarkConfig
+import io.sakurasou.renkei.config.CallForwardingConfig
+import io.sakurasou.renkei.config.CallQuicConfig
 import io.sakurasou.renkei.controller.authenticatedCallRoutes
 import io.sakurasou.renkei.controller.publicAssetRoutes
 import io.sakurasou.renkei.controller.publicCallRoutes
@@ -193,6 +195,73 @@ class CallSignalingTest {
 
             androidWs.close()
             webWs.close()
+            sessionManager.close()
+        }
+
+    @Test
+    fun `advertises QUIC and WebTransport endpoints and adds QUIC origin to call page CSP when enabled`() =
+        testApplication {
+            val quicConfig =
+                CallQuicConfig(
+                    host = "0.0.0.0",
+                    port = 8443,
+                    publicUrl = URI.create("https://wt.renkei.example:8443"),
+                    certPath = "/etc/ssl/cert.pem",
+                    keyPath = "/etc/ssl/key.pem",
+                )
+            val sessionManager = CallSessionManager(config = CallForwardingConfig(quic = quicConfig))
+            val dispatcher =
+                CallNotificationDispatcher(
+                    subscribeRelationDAO = FakeSubscribeRelationDAO(),
+                    notificationTargetDAO = FakeNotificationTargetDAO(),
+                    barkNotifier =
+                        object : BarkNotifier {
+                            override suspend fun notifyNewMessage(
+                                deviceKey: String,
+                                messageID: Long,
+                                message: BarkNotification,
+                            ): BarkPushResult = BarkPushResult.Accepted(1000L)
+                        },
+                    barkConfig = null,
+                )
+
+            application {
+                install(ContentNegotiation) { json() }
+                install(Authentication) {
+                    jwt("auth-jwt") {
+                        verifier(JWT.require(Algorithm.HMAC256(jwtSecret)).build())
+                        validate { credential -> JWTPrincipal(credential.payload) }
+                    }
+                }
+                configureSockets()
+                routing {
+                    publicCallRoutes(sessionManager)
+                    authenticate("auth-jwt") {
+                        authenticatedCallRoutes(sessionManager, dispatcher)
+                    }
+                }
+            }
+
+            val pageResponse = client.get("/call")
+            assertEquals(HttpStatusCode.OK, pageResponse.status)
+            val csp = assertNotNull(pageResponse.headers["Content-Security-Policy"])
+            assertTrue(csp.contains("https://wt.renkei.example:8443"))
+
+            val androidJwt =
+                JWT.create()
+                    .withClaim("device_id", "android-device-quic")
+                    .sign(Algorithm.HMAC256(jwtSecret))
+            val createResponse =
+                client.post("/call/sessions") {
+                    header(HttpHeaders.Authorization, "Bearer $androidJwt")
+                    contentType(ContentType.Application.Json)
+                    setBody(json.encodeToString(CreateCallSessionRequest("+86 13900139000", "SPEAKERPHONE")))
+                }
+            assertEquals(HttpStatusCode.Created, createResponse.status)
+            val created = json.decodeFromString<CreateCallSessionResponse>(createResponse.bodyAsText())
+            assertEquals("opus", created.codec)
+            assertEquals("https://wt.renkei.example:8443", created.quicUrl)
+
             sessionManager.close()
         }
 }

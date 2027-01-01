@@ -13,6 +13,8 @@ data class CreateCallSessionRequest(
 data class CreateCallSessionResponse(
     val sessionId: String,
     val sampleRate: Int = CallForwardingConfig.AUDIO_SAMPLE_RATE,
+    val codec: String = CallForwardingConfig.DEFAULT_CODEC,
+    val quicUrl: String? = null,
     val expiresAtEpochMillis: Long,
     val notifiedSubscribers: Int,
 )
@@ -29,7 +31,9 @@ data class RedeemCallSessionResponse(
     val audioMode: String,
     val state: String,
     val sampleRate: Int = CallForwardingConfig.AUDIO_SAMPLE_RATE,
+    val codec: String = CallForwardingConfig.DEFAULT_CODEC,
     val wsToken: String,
+    val wtUrl: String? = null,
     val expiresAtEpochMillis: Long,
 )
 
@@ -47,6 +51,8 @@ data class CallControlMessage(
     val state: String? = null,
     val audioMode: String? = null,
     val sampleRate: Int? = null,
+    val codec: String? = null,
+    val transport: String? = null,
     val connected: Boolean? = null,
     val detail: String? = null,
     val digit: String? = null,

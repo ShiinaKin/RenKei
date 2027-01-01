@@ -4,6 +4,7 @@ hikari = "7.0.2"
 sqlite = "3.51.3.0"
 kotlin = "2.5.0"
 logback = "1.5.37"
+netty = "4.2.22.Final"
 ucasoft-ktorSimpleCache = "0.72.1"
 
 [libraries]
@@ -18,6 +19,9 @@ sqlite = { module = "org.xerial:sqlite-jdbc", version.ref = "sqlite" }
 hikari = { module = "com.zaxxer:HikariCP", version.ref = "hikari" }
 
 logback-classic = { module = "ch.qos.logback:logback-classic", version.ref = "logback" }
+netty-codec-http3 = { module = "io.netty:netty-codec-http3", version.ref = "netty" }
+netty-codec-native-quic = { module = "io.netty:netty-codec-native-quic", version.ref = "netty" }
+netty-pkitesting = { module = "io.netty:netty-pkitesting", version.ref = "netty" }
 ucasoft-ktorSimpleCache = { module = "com.ucasoft.ktor:ktor-simple-cache", version.ref = "ucasoft-ktorSimpleCache" }
 ucasoft-ktorSimpleMemoryCache = { module = "com.ucasoft.ktor:ktor-simple-memory-cache", version.ref = "ucasoft-ktorSimpleCache" }
 

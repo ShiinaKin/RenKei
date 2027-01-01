@@ -19,5 +19,6 @@ ENV DATABASE_PASSWORD=""
 ENV JAVA_OPTS="-Xmx256M"
 
 EXPOSE 8080
+EXPOSE 8443/udp
 
 ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS -jar /app/renkei.jar"]

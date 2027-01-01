@@ -45,9 +45,10 @@ fun Route.publicCallRoutes(sessionManager: CallSessionManager) {
             call.response.header(HttpHeaders.CacheControl, "no-store")
             call.response.header("Referrer-Policy", "no-referrer")
             call.response.header("X-Robots-Tag", "noindex, nofollow")
+            val quicOrigin = sessionManager.config.quic?.publicOrigin?.let { " $it" }.orEmpty()
             call.response.header(
                 "Content-Security-Policy",
-                "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self' ws: wss:",
+                "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self' ws: wss:$quicOrigin",
             )
             call.respondText(CALL_WEB_PAGE, ContentType.Text.Html, HttpStatusCode.OK)
         }
@@ -102,6 +103,8 @@ fun Route.publicCallRoutes(sessionManager: CallSessionManager) {
                             state = verified.state,
                             audioMode = verified.audioMode,
                             sampleRate = verified.sampleRate,
+                            codec = verified.codec,
+                            transport = "ws",
                         ),
                     ),
                 ),
@@ -154,6 +157,8 @@ fun Route.authenticatedCallRoutes(
                 CreateCallSessionResponse(
                     sessionId = created.sessionId,
                     sampleRate = created.sampleRate,
+                    codec = created.codec,
+                    quicUrl = created.quicUrl,
                     expiresAtEpochMillis = created.expiresAtEpochMillis,
                     notifiedSubscribers = notified,
                 ),

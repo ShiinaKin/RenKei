@@ -107,7 +107,6 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
     .btn.accept { background: var(--green); color: #052e16; }
     .btn.danger { background: var(--red); color: #fff; }
     .btn.toggled { background: var(--blue); color: #fff; }
-    .btn.full { grid-column: span 2; }
     .keypad {
       display: none;
       grid-template-columns: repeat(3, 1fr);
@@ -169,6 +168,15 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
     const keypadBtn = document.getElementById('keypadBtn');
     const keypadEl = document.getElementById('keypad');
 
+    const PACKET_HEADER_BYTES = 6;
+    const CODEC_TAG_OPUS = 0x01;
+    const CODEC_TAG_PCM16 = 0x02;
+    const OPUS_SAMPLE_RATE = 48000;
+    const OPUS_FRAME_SAMPLES = 960;
+    const PCM_SAMPLE_RATE = 16000;
+    const PCM_FRAME_SAMPLES = 320;
+    const WT_CONNECT_TIMEOUT_MS = 3500;
+
     const TOKEN_CACHE_KEY = 'renkei-call-token';
     function readCachedToken() {
       try { return sessionStorage.getItem(TOKEN_CACHE_KEY) || ''; } catch (_) { return ''; }
@@ -186,22 +194,41 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
       try { history.replaceState(null, '', location.pathname); } catch (_) {}
     }
 
+    const textEncoder = new TextEncoder();
+    const textDecoder = new TextDecoder();
+
     let session = null;
+    let transportKind = 'ws';
     let ws = null;
+    let wt = null;
+    let wtControlWriter = null;
+    let wtDatagramWriter = null;
+    let transportReady = false;
+
     let audioCtx = null;
     let mediaStream = null;
     let processorNode = null;
-    let targetSampleRate = 16000;
+    let opusEncoder = null;
+    let opusDecoder = null;
+    let opusSupported = false;
+    let activeCodec = 'pcm';
+
     let isAccepted = false;
     let isMuted = false;
     let isEnded = false;
     let nextPlayTime = 0;
     let rxFrames = 0;
     let txFrames = 0;
+    let droppedRxFrames = 0;
+    let txSeq = 0;
+    let lastRxSeq = -1;
+    let txTimestampUs = 0;
+    let rxTimestampUs = 0;
     let timerHandle = null;
     let callStartedAt = 0;
     let resamplePos = 0;
-    let pendingTx = [];
+    let pendingOpusFloat = [];
+    let pendingPcmInt16 = [];
 
     const DIGITS = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '*', '0', '#'];
     DIGITS.forEach(digit => {
@@ -228,8 +255,14 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
     }
 
     function updateMetrics() {
-      if (!isAccepted && rxFrames === 0 && txFrames === 0) return;
-      metricsEl.textContent = '音频帧 RX:' + rxFrames + ' · TX:' + txFrames + ' · ' + targetSampleRate + 'Hz PCM';
+      const tLabel = transportKind === 'wt' ? 'QUIC' : 'WSS';
+      const cLabel = activeCodec === 'opus' ? 'Opus 48k' : 'PCM 16k';
+      if (!isAccepted && rxFrames === 0 && txFrames === 0) {
+        metricsEl.textContent = tLabel + ' · ' + cLabel;
+        return;
+      }
+      const dropSuffix = droppedRxFrames > 0 ? ' · 丢弃:' + droppedRxFrames : '';
+      metricsEl.textContent = tLabel + ' · ' + cLabel + ' · RX:' + rxFrames + ' TX:' + txFrames + dropSuffix;
     }
 
     function startTimer() {
@@ -243,7 +276,51 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
       }, 500);
     }
 
+    function packAudioPacket(codecTag, seq, payloadBytes) {
+      const out = new Uint8Array(PACKET_HEADER_BYTES + payloadBytes.length);
+      out[0] = codecTag;
+      out[1] = 0;
+      const view = new DataView(out.buffer);
+      view.setUint32(2, seq >>> 0, false);
+      out.set(payloadBytes, PACKET_HEADER_BYTES);
+      return out;
+    }
+
+    function sendControl(payload) {
+      const raw = JSON.stringify(payload);
+      if (transportKind === 'wt' && wtControlWriter) {
+        wtControlWriter.write(textEncoder.encode(raw + '\n')).catch(() => {});
+        return;
+      }
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(raw);
+      }
+    }
+
+    function sendAudioPacket(packetUint8) {
+      if (isEnded) return;
+      if (transportKind === 'wt' && wtDatagramWriter) {
+        wtDatagramWriter.write(packetUint8).catch(() => {});
+        txFrames++;
+        updateMetrics();
+        return;
+      }
+      if (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 16384) {
+        ws.send(packetUint8.buffer);
+        txFrames++;
+        updateMetrics();
+      }
+    }
+
     function stopAudio() {
+      if (opusEncoder) {
+        try { opusEncoder.close(); } catch (_) {}
+        opusEncoder = null;
+      }
+      if (opusDecoder) {
+        try { opusDecoder.close(); } catch (_) {}
+        opusDecoder = null;
+      }
       if (processorNode) {
         try { processorNode.disconnect(); } catch (_) {}
         processorNode.onaudioprocess = null;
@@ -263,6 +340,25 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
       }
     }
 
+    function closeTransport() {
+      if (wtControlWriter) {
+        try { wtControlWriter.close().catch(() => {}); } catch (_) {}
+        wtControlWriter = null;
+      }
+      if (wtDatagramWriter) {
+        try { wtDatagramWriter.releaseLock(); } catch (_) {}
+        wtDatagramWriter = null;
+      }
+      if (wt) {
+        try { wt.close(); } catch (_) {}
+        wt = null;
+      }
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        try { ws.close(); } catch (_) {}
+      }
+      ws = null;
+    }
+
     function markEnded(reason) {
       if (isEnded) return;
       isEnded = true;
@@ -275,30 +371,20 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
       muteBtn.disabled = true;
       keypadBtn.disabled = true;
       keypadEl.classList.remove('open');
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        try { ws.close(); } catch (_) {}
-      }
+      closeTransport();
     }
 
-    function playIncomingPcm(arrayBuffer) {
-      if (!audioCtx || isEnded) return;
-      const int16 = new Int16Array(arrayBuffer);
-      if (int16.length === 0) return;
-      rxFrames++;
-      updateMetrics();
-
+    function playFloat32Pcm(samples, sampleRate) {
+      if (!audioCtx || isEnded || samples.length === 0) return;
       const now = audioCtx.currentTime;
       if (nextPlayTime < now) {
-        nextPlayTime = now + 0.05;
-      } else if (nextPlayTime > now + 0.32) {
+        nextPlayTime = now + 0.04;
+      } else if (nextPlayTime > now + 0.28) {
+        droppedRxFrames++;
         return;
       }
-
-      const buffer = audioCtx.createBuffer(1, int16.length, targetSampleRate);
-      const channel = buffer.getChannelData(0);
-      for (let i = 0; i < int16.length; i++) {
-        channel[i] = int16[i] / 32768;
-      }
+      const buffer = audioCtx.createBuffer(1, samples.length, sampleRate);
+      buffer.getChannelData(0).set(samples);
       const source = audioCtx.createBufferSource();
       source.buffer = buffer;
       source.connect(audioCtx.destination);
@@ -306,37 +392,223 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
       nextPlayTime += buffer.duration;
     }
 
+    function ensureOpusDecoder() {
+      if (opusDecoder && opusDecoder.state === 'configured') return opusDecoder;
+      if (typeof AudioDecoder === 'undefined' || typeof EncodedAudioChunk === 'undefined') return null;
+      opusDecoder = new AudioDecoder({
+        output: audioData => {
+          try {
+            const count = audioData.numberOfFrames;
+            const fmt = audioData.format || 'f32-planar';
+            let samples;
+            if (fmt === 'f32' || fmt === 'f32-planar') {
+              samples = new Float32Array(count);
+              audioData.copyTo(samples, { planeIndex: 0 });
+            } else if (fmt === 's16' || fmt === 's16-planar') {
+              const i16 = new Int16Array(count);
+              audioData.copyTo(i16, { planeIndex: 0 });
+              samples = new Float32Array(count);
+              for (let i = 0; i < count; i++) samples[i] = i16[i] / 32768;
+            } else {
+              samples = new Float32Array(count);
+              audioData.copyTo(samples, { planeIndex: 0, format: 'f32-planar' });
+            }
+            playFloat32Pcm(samples, audioData.sampleRate || OPUS_SAMPLE_RATE);
+          } finally {
+            audioData.close();
+          }
+        },
+        error: err => {
+          showError('Opus 解码异常：' + (err && err.message ? err.message : err));
+        },
+      });
+      opusDecoder.configure({
+        codec: 'opus',
+        sampleRate: OPUS_SAMPLE_RATE,
+        numberOfChannels: 1,
+      });
+      return opusDecoder;
+    }
+
+    function handleIncomingAudioPacket(rawBytes) {
+      if (!audioCtx || isEnded || rawBytes.length <= PACKET_HEADER_BYTES) return;
+      const codecTag = rawBytes[0];
+      const view = new DataView(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength);
+      const seq = view.getUint32(2, false);
+      const payload = rawBytes.subarray(PACKET_HEADER_BYTES);
+
+      if (lastRxSeq >= 0) {
+        const delta = (seq - lastRxSeq) | 0;
+        if (delta <= 0 && delta > -1000) {
+          droppedRxFrames++;
+          updateMetrics();
+          return;
+        }
+      }
+      lastRxSeq = seq;
+      rxFrames++;
+      updateMetrics();
+
+      if (codecTag === CODEC_TAG_OPUS) {
+        const decoder = ensureOpusDecoder();
+        if (!decoder) return;
+        try {
+          decoder.decode(new EncodedAudioChunk({
+            type: 'key',
+            timestamp: rxTimestampUs,
+            duration: 20000,
+            data: payload,
+          }));
+          rxTimestampUs += 20000;
+        } catch (_) {
+          droppedRxFrames++;
+        }
+        return;
+      }
+
+      if (codecTag === CODEC_TAG_PCM16) {
+        const sampleCount = payload.byteLength >> 1;
+        if (sampleCount <= 0) return;
+        const pView = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+        const samples = new Float32Array(sampleCount);
+        for (let i = 0; i < sampleCount; i++) {
+          samples[i] = pView.getInt16(i * 2, true) / 32768;
+        }
+        playFloat32Pcm(samples, PCM_SAMPLE_RATE);
+      }
+    }
+
     function pushCapturedAudio(float32Input, inputSampleRate) {
-      if (isMuted || isEnded || !ws || ws.readyState !== WebSocket.OPEN) return;
-      const ratio = inputSampleRate / targetSampleRate;
+      if (isMuted || isEnded) return;
+      if (activeCodec === 'opus' && opusEncoder && opusEncoder.state === 'configured') {
+        const ratio = inputSampleRate / OPUS_SAMPLE_RATE;
+        while (resamplePos < float32Input.length) {
+          const idx = Math.floor(resamplePos);
+          const frac = resamplePos - idx;
+          const s0 = float32Input[idx];
+          const s1 = idx + 1 < float32Input.length ? float32Input[idx + 1] : s0;
+          pendingOpusFloat.push(Math.max(-1, Math.min(1, s0 + (s1 - s0) * frac)));
+          resamplePos += ratio;
+        }
+        resamplePos -= float32Input.length;
+
+        while (pendingOpusFloat.length >= OPUS_FRAME_SAMPLES) {
+          const frame = new Float32Array(pendingOpusFloat.splice(0, OPUS_FRAME_SAMPLES));
+          if (opusEncoder.encodeQueueSize > 4) continue;
+          const audioData = new AudioData({
+            format: 'f32-planar',
+            sampleRate: OPUS_SAMPLE_RATE,
+            numberOfFrames: OPUS_FRAME_SAMPLES,
+            numberOfChannels: 1,
+            timestamp: txTimestampUs,
+            data: frame,
+          });
+          txTimestampUs += 20000;
+          try {
+            opusEncoder.encode(audioData);
+          } finally {
+            audioData.close();
+          }
+        }
+        return;
+      }
+
+      const ratio = inputSampleRate / PCM_SAMPLE_RATE;
       while (resamplePos < float32Input.length) {
         const idx = Math.floor(resamplePos);
         const frac = resamplePos - idx;
         const s0 = float32Input[idx];
         const s1 = idx + 1 < float32Input.length ? float32Input[idx + 1] : s0;
         const sample = Math.max(-1, Math.min(1, s0 + (s1 - s0) * frac));
-        pendingTx.push(sample < 0 ? Math.round(sample * 32768) : Math.round(sample * 32767));
+        pendingPcmInt16.push(sample < 0 ? Math.round(sample * 32768) : Math.round(sample * 32767));
         resamplePos += ratio;
       }
       resamplePos -= float32Input.length;
 
-      const frameSize = 320;
-      while (pendingTx.length >= frameSize) {
-        const chunk = pendingTx.splice(0, frameSize);
-        if (ws.bufferedAmount < 16384) {
-          const int16 = new Int16Array(chunk);
-          ws.send(int16.buffer);
-          txFrames++;
+      while (pendingPcmInt16.length >= PCM_FRAME_SAMPLES) {
+        const chunk = pendingPcmInt16.splice(0, PCM_FRAME_SAMPLES);
+        const pcmBytes = new Uint8Array(PCM_FRAME_SAMPLES * 2);
+        const pView = new DataView(pcmBytes.buffer);
+        for (let i = 0; i < PCM_FRAME_SAMPLES; i++) {
+          pView.setInt16(i * 2, chunk[i], true);
         }
+        sendAudioPacket(packAudioPacket(CODEC_TAG_PCM16, txSeq++, pcmBytes));
       }
-      updateMetrics();
+    }
+
+    async function probeOpusSupport() {
+      if (
+        typeof AudioEncoder === 'undefined' ||
+        typeof AudioDecoder === 'undefined' ||
+        typeof AudioData === 'undefined' ||
+        typeof EncodedAudioChunk === 'undefined'
+      ) {
+        return false;
+      }
+      try {
+        const enc = await AudioEncoder.isConfigSupported({
+          codec: 'opus',
+          sampleRate: OPUS_SAMPLE_RATE,
+          numberOfChannels: 1,
+          bitrate: 24000,
+        });
+        const dec = await AudioDecoder.isConfigSupported({
+          codec: 'opus',
+          sampleRate: OPUS_SAMPLE_RATE,
+          numberOfChannels: 1,
+        });
+        return Boolean(enc && enc.supported && dec && dec.supported);
+      } catch (_) {
+        return false;
+      }
+    }
+
+    function initOpusEncoder() {
+      opusEncoder = new AudioEncoder({
+        output: chunk => {
+          const payload = new Uint8Array(chunk.byteLength);
+          chunk.copyTo(payload);
+          sendAudioPacket(packAudioPacket(CODEC_TAG_OPUS, txSeq++, payload));
+        },
+        error: err => {
+          showError('Opus 编码异常，回退 PCM：' + (err && err.message ? err.message : err));
+          activeCodec = 'pcm';
+          updateMetrics();
+        },
+      });
+      const baseConfig = {
+        codec: 'opus',
+        sampleRate: OPUS_SAMPLE_RATE,
+        numberOfChannels: 1,
+        bitrate: 24000,
+      };
+      try {
+        opusEncoder.configure({
+          ...baseConfig,
+          opus: { frameDuration: 20000, application: 'voip' },
+        });
+      } catch (_) {
+        opusEncoder.configure(baseConfig);
+      }
     }
 
     async function startWebAudio() {
       const AudioContextCtor = window.AudioContext || window.webkitAudioContext;
-      audioCtx = new AudioContextCtor();
+      audioCtx = new AudioContextCtor({ sampleRate: OPUS_SAMPLE_RATE });
       await audioCtx.resume();
-      nextPlayTime = audioCtx.currentTime + 0.06;
+      nextPlayTime = audioCtx.currentTime + 0.05;
+      resamplePos = 0;
+      pendingOpusFloat = [];
+      pendingPcmInt16 = [];
+
+      if (activeCodec === 'opus') {
+        try {
+          initOpusEncoder();
+          ensureOpusDecoder();
+        } catch (_) {
+          activeCodec = 'pcm';
+        }
+      }
 
       mediaStream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -361,12 +633,7 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
       source.connect(processorNode);
       processorNode.connect(silentGain);
       silentGain.connect(audioCtx.destination);
-    }
-
-    function sendControl(payload) {
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify(payload));
-      }
+      updateMetrics();
     }
 
     function sendDtmf(digit) {
@@ -374,7 +641,132 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
       statusDetail.textContent = '已发送按键音：' + digit;
     }
 
+    function handleControlMessage(msg) {
+      switch (msg.type) {
+        case 'ready':
+          transportReady = true;
+          if (msg.codec === 'pcm') activeCodec = 'pcm';
+          setBadge(msg.state === 'ACTIVE' ? '通话中' : '来电响铃中', msg.state === 'ACTIVE' ? 'active' : '');
+          statusDetail.textContent = '音频模式：' + modeLabel(msg.audioMode || session.audioMode);
+          acceptBtn.disabled = false;
+          endBtn.disabled = false;
+          updateMetrics();
+          break;
+        case 'peer':
+          if (!msg.connected && !isEnded) {
+            statusDetail.textContent = '手机端暂未在线，等待连接…';
+          }
+          break;
+        case 'state':
+          if (msg.codec === 'pcm' || msg.codec === 'opus') {
+            activeCodec = msg.codec;
+            updateMetrics();
+          }
+          if (msg.audioMode) {
+            statusDetail.textContent = '音频模式：' + modeLabel(msg.audioMode) + (msg.detail ? ' · ' + msg.detail : '');
+          } else if (msg.detail) {
+            statusDetail.textContent = msg.detail;
+          }
+          if (msg.state === 'OFFHOOK') {
+            setBadge('通话中', 'active');
+            endBtn.textContent = '挂断';
+            startTimer();
+          } else if (msg.state === 'IDLE') {
+            markEnded(msg.detail || '对方已挂断');
+          }
+          break;
+        case 'error':
+          showError(msg.message || '手机端音频通道异常');
+          break;
+        case 'ended':
+          markEnded(msg.reason || '通话已结束');
+          break;
+      }
+    }
+
+    async function connectWebTransport() {
+      if (typeof WebTransport === 'undefined' || !session.wtUrl) {
+        return false;
+      }
+      let candidate = null;
+      try {
+        candidate = new WebTransport(session.wtUrl);
+        await Promise.race([
+          candidate.ready,
+          new Promise((_, reject) => setTimeout(() => reject(new Error('WebTransport timeout')), WT_CONNECT_TIMEOUT_MS)),
+        ]);
+
+        const bidi = await candidate.createBidirectionalStream();
+        wt = candidate;
+        transportKind = 'wt';
+        wtControlWriter = bidi.writable.getWriter();
+        wtDatagramWriter = candidate.datagrams.writable.getWriter();
+
+        sendControl({ type: 'auth', token: session.wsToken });
+
+        (async () => {
+          const reader = bidi.readable.getReader();
+          let buf = '';
+          try {
+            while (!isEnded) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              buf += textDecoder.decode(value, { stream: true });
+              let nl;
+              while ((nl = buf.indexOf('\n')) >= 0) {
+                const line = buf.slice(0, nl).trim();
+                buf = buf.slice(nl + 1);
+                if (!line) continue;
+                try { handleControlMessage(JSON.parse(line)); } catch (_) {}
+              }
+            }
+          } catch (_) {}
+        })();
+
+        (async () => {
+          const reader = candidate.datagrams.readable.getReader();
+          try {
+            while (!isEnded) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              if (value) handleIncomingAudioPacket(value);
+            }
+          } catch (_) {}
+        })();
+
+        candidate.closed.then(() => {
+          if (!isEnded) {
+            if (!transportReady) {
+              closeTransport();
+              connectWebSocket();
+            } else {
+              markEnded('与服务器的 QUIC 连接已断开');
+            }
+          }
+        }).catch(() => {
+          if (!isEnded) {
+            if (!transportReady) {
+              closeTransport();
+              connectWebSocket();
+            } else {
+              markEnded('与服务器的 QUIC 连接异常中断');
+            }
+          }
+        });
+
+        updateMetrics();
+        return true;
+      } catch (_) {
+        if (candidate && candidate !== wt) {
+          try { candidate.close(); } catch (_) {}
+        }
+        closeTransport();
+        return false;
+      }
+    }
+
     function connectWebSocket() {
+      transportKind = 'ws';
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
       const url = proto + '//' + location.host + '/call/ws/web/' + encodeURIComponent(session.sessionId);
       ws = new WebSocket(url);
@@ -386,45 +778,12 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
 
       ws.onmessage = event => {
         if (event.data instanceof ArrayBuffer) {
-          playIncomingPcm(event.data);
+          handleIncomingAudioPacket(new Uint8Array(event.data));
           return;
         }
         let msg;
         try { msg = JSON.parse(event.data); } catch (_) { return; }
-        switch (msg.type) {
-          case 'ready':
-            targetSampleRate = msg.sampleRate || targetSampleRate;
-            setBadge(msg.state === 'ACTIVE' ? '通话中' : '来电响铃中', msg.state === 'ACTIVE' ? 'active' : '');
-            statusDetail.textContent = '音频模式：' + modeLabel(msg.audioMode || session.audioMode);
-            acceptBtn.disabled = false;
-            endBtn.disabled = false;
-            break;
-          case 'peer':
-            if (!msg.connected && !isEnded) {
-              statusDetail.textContent = '手机端暂未在线，等待连接…';
-            }
-            break;
-          case 'state':
-            if (msg.audioMode) {
-              statusDetail.textContent = '音频模式：' + modeLabel(msg.audioMode) + (msg.detail ? ' · ' + msg.detail : '');
-            } else if (msg.detail) {
-              statusDetail.textContent = msg.detail;
-            }
-            if (msg.state === 'OFFHOOK') {
-              setBadge('通话中', 'active');
-              endBtn.textContent = '挂断';
-              startTimer();
-            } else if (msg.state === 'IDLE') {
-              markEnded(msg.detail || '对方已挂断');
-            }
-            break;
-          case 'error':
-            showError(msg.message || '手机端音频通道异常');
-            break;
-          case 'ended':
-            markEnded(msg.reason || '通话已结束');
-            break;
-        }
+        handleControlMessage(msg);
       };
 
       ws.onclose = () => {
@@ -436,6 +795,7 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
       ws.onerror = () => {
         showError('WebSocket 连接失败，请检查网络或 HTTPS 证书');
       };
+      updateMetrics();
     }
 
     acceptBtn.onclick = async () => {
@@ -449,7 +809,7 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
         endBtn.textContent = '挂断';
         muteBtn.disabled = false;
         keypadBtn.disabled = false;
-        sendControl({ type: 'accept' });
+        sendControl({ type: 'accept', codec: activeCodec });
         startTimer();
       } catch (err) {
         acceptBtn.disabled = false;
@@ -488,6 +848,8 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
         statusDetail.textContent = '未检测到通话令牌，请从 Bark 来电通知重新打开。';
         return;
       }
+      opusSupported = await probeOpusSupport();
+      activeCodec = opusSupported ? 'opus' : 'pcm';
       try {
         const res = await fetch('/call/redeem', {
           method: 'POST',
@@ -498,10 +860,13 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
           throw new Error(await res.text() || ('HTTP ' + res.status));
         }
         session = await res.json();
-        targetSampleRate = session.sampleRate || 16000;
+        if (session.codec === 'pcm') activeCodec = 'pcm';
         callerNumberEl.textContent = session.callerNumber || '未知号码';
         statusDetail.textContent = '音频模式：' + modeLabel(session.audioMode);
-        connectWebSocket();
+        const connectedWt = await connectWebTransport();
+        if (!connectedWt) {
+          connectWebSocket();
+        }
       } catch (err) {
         setBadge('会话已失效', 'ended');
         statusDetail.textContent = '来电已结束或链接已过期。';

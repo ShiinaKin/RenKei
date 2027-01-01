@@ -4,8 +4,10 @@ import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationStopped
 import io.sakurasou.renkei.call.CallNotificationDispatcher
 import io.sakurasou.renkei.call.CallSessionManager
+import io.sakurasou.renkei.call.quic.CallQuicServer
 import io.sakurasou.renkei.config.loadBarkConfig
 import io.sakurasou.renkei.config.loadCallForwardingConfig
+import io.sakurasou.renkei.util.JwtUtils
 import io.sakurasou.renkei.model.dao.device.DeviceDAO
 import io.sakurasou.renkei.model.dao.device.DeviceDAOImpl
 import io.sakurasou.renkei.model.dao.message.MessageDAO
@@ -26,6 +28,7 @@ object InstanceCenter {
     private var notification: MessageNotification? = null
     private var barkNotifier: BarkNotifier? = null
     private var callSessionManager: CallSessionManager? = null
+    private var callQuicServer: CallQuicServer? = null
 
     fun init(application: Application) {
         val barkConfig = application.loadBarkConfig()
@@ -61,17 +64,29 @@ object InstanceCenter {
         notification = DIManager.getDIInstance().get()
         barkNotifier = DIManager.getDIInstance().get()
         callSessionManager = DIManager.getDIInstance().get()
+        callQuicServer =
+            callConfig.quic?.let { quicConfig ->
+                CallQuicServer
+                    .fromConfig(
+                        config = quicConfig,
+                        sessionManager = requireNotNull(callSessionManager),
+                        jwtVerifier = JwtUtils.verifier(),
+                    ).start()
+            }
         logger.info(
-            "Application dependencies initialized: barkEnabled={}, barkHost={}",
+            "Application dependencies initialized: barkEnabled={}, barkHost={}, callQuicEnabled={}",
             barkConfig != null,
             barkConfig?.baseURL?.host ?: "disabled",
+            callQuicServer != null,
         )
     }
 
     fun close() {
+        callQuicServer?.close()
         notification?.close()
         callSessionManager?.close()
         (barkNotifier as? AutoCloseable)?.close()
+        callQuicServer = null
         notification = null
         callSessionManager = null
         barkNotifier = null
