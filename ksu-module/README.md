@@ -15,6 +15,6 @@
    bash ksu-module/build-ksu-module.sh
    ```
    将生成 `ksu-module/renkei-privapp-ksu.zip`。
-3. 推送到手机并在 **KernelSU 管理器 → 模块 → 安装** 中刷入 `renkei-privapp-ksu.zip`，然后重启手机。
-   - 若使用新版 KernelSU（未内置系统分区挂载），请先在 KernelSU 中安装一个 overlayfs 元模块（如 `meta-overlayfs`）以确保 `/system/priv-app` 生效。
+3. 推送到手机并在 **KernelSU 管理器 → 模块 → 从本地安装** 中刷入 `renkei-privapp-ksu.zip`，然后重启手机。
+   - **KernelSU 3.x 必看**：新版 KernelSU 默认不包含内置 `/system` 挂载器，需**先刷入**官方挂载元模块 [`meta-overlayfs`](https://github.com/KernelSU-Modules-Repo/meta-overlayfs/releases)（或其他支持 `/system` 挂载的 Metamodule），再刷入 `renkei-privapp-ksu.zip` 并重启，否则 `/system/priv-app` 不会生效。
 4. 重启后打开 RenKei「权限」页，确认「语音转发 · 特权音频直注」显示为 **`直注就绪`**。

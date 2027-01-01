@@ -1,64 +1,24 @@
-# backend
+# RenKei Backend
 
-This project was created using the [Ktor Project Generator](https://start.ktor.io).
+RenKei 的自托管后端服务（基于 Ktor CIO + Exposed + SQLite + WebSockets），负责设备注册与公钥管理、订阅关系维护、端到端加密 Bark 通知推送（短信与通话按分组/图标独立分流），以及轻量级 16 kHz PCM 实时双向语音通话中继与 Safari 接听网页。
 
-Here are some useful links to get you started:
- * [Ktor Documentation](https://ktor.io/docs/home.html)
- * [Ktor GitHub page](https://github.com/ktorio/ktor)
- * [Ktor Slack chat](https://app.slack.com/client/T09229ZC6/C0A974TJ9). [Request an invite](https://surveys.jetbrains.com/s3/kotlin-slack-sign-up).
+## 构建与运行
 
+默认使用 SQLite。首次启动时会自动创建数据目录、`data/renkei.db` 及全部数据表；如需自定义路径或数据库，请配置 `DATABASE_URL`。
 
-## Features
-Here's a list of features included in this project:
-
-| Name | Description |
-|------|-------------|
-| [AsyncAPI](https://start.ktor.io/p/com.asyncapi/server-asyncapi) | Generates and serves AsyncAPI documentation |
-| [Caching Headers](https://start.ktor.io/p/io.ktor/server-caching-headers) | Provides options for responding with standard cache-control headers |
-| [Compression](https://start.ktor.io/p/io.ktor/server-compression) | Compresses responses using encoding algorithms like GZIP |
-| [Simple Cache](https://start.ktor.io/p/com.ucasoft/server-simple-cache) | Provides API for cache management |
-| [Simple Memory Cache](https://start.ktor.io/p/com.ucasoft/server-simple-memory-cache) | Provides memory cache for Simple Cache plugin |
-| [Authentication](https://start.ktor.io/p/io.ktor/server-auth) | Provides extension point for handling the Authorization header |
-| [Authentication JWT](https://start.ktor.io/p/io.ktor/server-auth-jwt) | Handles JSON Web Token (JWT) bearer authentication scheme |
-| [Request Validation](https://start.ktor.io/p/io.ktor/server-request-validation) | Adds validation for incoming requests |
-| [Static Content](https://start.ktor.io/p/io.ktor/server-static-content) | Serves static files from defined locations |
-| [Call Logging](https://start.ktor.io/p/io.ktor/server-call-logging) | Logs client requests |
-| [Call ID](https://start.ktor.io/p/io.ktor/server-callid) | Allows to identify a request/call. |
-| [Content Negotiation](https://start.ktor.io/p/io.ktor/server-content-negotiation) | Provides automatic content conversion according to Content-Type and Accept headers |
-| [kotlinx.serialization](https://start.ktor.io/p/io.ktor/server-kotlinx-serialization) | Handles JSON serialization using kotlinx.serialization library |
-| [Exposed](https://start.ktor.io/p/org.jetbrains/server-exposed) | Adds Exposed database to your application |
-
-
-## Building & Running
-
-SQLite is the default database. On first startup, the backend creates the parent directory, the `data/renkei.db` database file, and all required tables automatically. Set `DATABASE_URL` only when a different location or database is needed.
-
-To build or run the project, use one of the following tasks:
-
-
-| Task | Description |
-|------|-------------|
-| `./gradlew test`    | Run the tests     |
-| `./gradlew build`   | Build the project |
-| `./gradlew run`     | Run the server    |
-
-If the server starts successfully, you'll see the following output:
-```
-2024-12-04 14:32:45.584 [main] INFO  Application - Application started in 0.303 seconds.
-2024-12-04 14:32:45.682 [main] INFO  Application - Responding at http://0.0.0.0:8080
-```
+| 命令 | 说明 |
+| :--- | :--- |
+| `./gradlew test` | 运行全部单元测试 |
+| `./gradlew build` | 编译、测试并构建发布产物（含 Fat JAR） |
+| `./gradlew run` | 本地启动服务（默认监听 `8080`） |
 
 ### Docker
 
-Build the backend image:
+构建镜像并挂载持久化卷运行：
 
 ```shell
 docker build -t renkei-backend .
-```
 
-Run it with the local environment file and a persistent Docker volume for SQLite:
-
-```shell
 docker run --rm \
   --name renkei-backend \
   -p 8080:8080 \
@@ -69,93 +29,114 @@ docker run --rm \
   renkei-backend
 ```
 
-The Docker build compiles the fat JAR in a Java 21 builder stage, then copies it into a Java 21 JRE image. `JAVA_OPTS` is optional and can be used to pass JVM startup arguments. Secrets are supplied at runtime and `.env` is excluded from the build context.
+Dockerfile 使用 `eclipse-temurin:25-jdk` 编译 Fat JAR，并在 `eclipse-temurin:25-jre` 中运行；敏感配置均在运行时通过环境变量注入，`.env` 已排除在构建上下文之外。
 
-Alternatively, build and start the backend with Docker Compose:
+也可使用 Docker Compose：
 
 ```shell
 docker compose up -d --build
-```
-
-Follow logs or stop the service with:
-
-```shell
 docker compose logs -f backend
 docker compose down
 ```
 
-Set `RENKEI_PORT` to change the host port or `JAVA_OPTS` to override the default JVM arguments. The SQLite database is stored in the `renkei-data` named volume.
+---
 
-## Bark message delivery
+## Bark 加密消息推送
 
-The backend sends a Bark notification after a device posts a message. The delivery path is:
+当 Android 宿主机调用 `POST /message/send` 上报消息后，后端按订阅关系查找已绑定 Bark 的 iOS 设备并推送：
 
 ```text
-message publisher -> POST /message/send -> subscription lookup
-                  -> iOS subscriber -> Bark server -> Bark app
+Android 宿主机 -> POST /message/send -> 订阅关系查询
+              -> iOS 订阅端 -> Bark Server -> iPhone Bark App
 ```
 
-Messages whose JSON-encoded UTF-8 body is at most 2 KiB are delivered in full. Longer messages contain a short preview and a link to a one-time web page where the full message can be viewed and copied. The link expires after ten minutes by default. Its 256-bit token is placed in the URL fragment, so it is not sent with the initial page request, and only a SHA-256 hash is stored by the backend.
+- **端到端加密**：推送内容（含 `title`、`body`、`group`、`icon`、`url` 等字段）先序列化为 JSON，再使用 **AES-256-GCM**（每次推送生成全新 12 字符随机 IV）加密为 `ciphertext`，Bark 服务端与 APNs 无法读取明文。
+- **长消息一次性阅读页**：UTF-8 编码超过 2 KiB 的消息自动下发短预览 + 一次性阅读链接（`/notification-message#<token>`）。256-bit 令牌仅放在 URL Fragment 中不随页面请求上报，服务端仅保存其 SHA-256 摘要，默认 10 分钟后过期，首次兑换即失效。
+- **消息去重**：Bark 通知 ID 由 RenKei 消息 ID 派生，重试推送会更新同一条通知而不会重复堆叠。
+- **自动重试**：传输错误及临时状态码（`429`、`5xx`）最多指数退避重试 3 次，日志中不泄露 `device_key`。
 
-All Bark content is encrypted with AES-256-GCM before it leaves the backend. Bark notification IDs are derived from the RenKei message ID so a repeated delivery updates the same notification instead of creating duplicates.
+### 短信与通话独立分组及图标
 
-The subscription relation and delivery target are independent: `/subscription/{publisher_device_id}` decides which publisher a device follows, while `/notification-target/bark` stores where that subscriber receives notifications.
+后端内置三枚同系列 256×256 PNG 图标并公开托管（`Cache-Control: public, max-age=604800`），按消息类型自动分流：
 
-### Bark configuration
+| 推送类别 | 触发来源 | 默认 Group | 默认 Icon 路径 |
+| :--- | :--- | :--- | :--- |
+| **短信（`SMS` / 旧版无 `category`）** | `POST /message/send` | `${BARK_GROUP} 短信`（默认 `RenKei 短信`） | `${BARK_PUBLIC_BASE_URL}/assets/icon-sms.png` |
+| **通话（`CALL` / 实时语音来电）** | `POST /call/sessions` 或 `category=CALL` | `${BARK_GROUP} 通话`（默认 `RenKei 通话`） | `${BARK_PUBLIC_BASE_URL}/assets/icon-call.png` |
+| **通用 / 模拟测试（`TEST`）** | `category=TEST` | `${BARK_GROUP}`（默认 `RenKei`） | `${BARK_PUBLIC_BASE_URL}/assets/icon.png` |
 
-Copy `.env.example` to `.env` and configure these values:
+### 环境变量配置
 
-| Variable | Description |
-|---|---|
-| `BARK_ENABLED` | Enables Bark delivery when set to `true`. |
-| `BARK_BASE_URL` | Bark server URL. Defaults to `https://api.day.app`; use an HTTPS URL for a self-hosted production server. |
-| `BARK_PUBLIC_BASE_URL` | Public HTTPS origin of this backend, used by long-message links, for example `https://renkei.example.com`. |
-| `BARK_TITLE` | Title shown on Bark notifications. |
-| `BARK_GROUP` | Bark notification group. |
-| `BARK_ENCRYPTION_KEY` | Exactly 32 printable ASCII characters. Configure the same value in Bark as AES256 / GCM / noPadding. |
-| `BARK_TIMEOUT_MILLIS` | Per-request connect and response timeout. |
-| `BARK_MESSAGE_LINK_TTL_SECONDS` | Lifetime of a one-time long-message link. Defaults to `600`. |
+#### 基础鉴权与数据库
 
-Generate a 32-character key, then keep it in the deployment secret store rather than source control:
+| 变量 | 说明 | 默认值 |
+| :--- | :--- | :--- |
+| `DATABASE_DRIVER` | JDBC 驱动类 | `org.sqlite.JDBC` |
+| `DATABASE_URL` | 数据库连接串 | `jdbc:sqlite:data/renkei.db` |
+| `DATABASE_USERNAME` / `DATABASE_PASSWORD` | 数据库凭证 | 空 |
+| `BASIC_AUTH_USERNAME` / `BASIC_AUTH_PASSWORD` | 设备注册/注销用 Basic 鉴权 | 必填 |
+| `JWT_SECRET` / `JWT_ISSUER` / `JWT_AUDIENCE` / `JWT_REALM` | 设备 JWT 签发与校验参数 | 必填 |
+
+#### Bark 推送配置
+
+| 变量 | 说明 | 默认值 |
+| :--- | :--- | :--- |
+| `BARK_ENABLED` | 设为 `true` 启用 Bark 推送 | `false` |
+| `BARK_BASE_URL` | Bark 服务地址（生产必须 HTTPS） | `https://api.day.app` |
+| `BARK_PUBLIC_BASE_URL` | 本后端公网 HTTPS Origin（用于长消息页、通话页与内置图标 URL） | 启用时必填 |
+| `BARK_TITLE` | 默认通知标题 | `RenKei` |
+| `BARK_GROUP` | 默认/测试通知分组，同时作为短信/通话分组前缀 | `RenKei` |
+| `BARK_SMS_GROUP` | 短信通知专属分组 | `${BARK_GROUP} 短信` |
+| `BARK_CALL_GROUP` | 通话/来电通知专属分组 | `${BARK_GROUP} 通话` |
+| `BARK_ICON` | 默认推送图标 HTTPS URL；设为 `none`/`off`/`disabled` 关闭自定义图标 | `${BARK_PUBLIC_BASE_URL}/assets/icon.png` |
+| `BARK_SMS_ICON` | 短信专属图标 HTTPS URL（同样支持 `none` 关闭） | 未改 `BARK_ICON` 时为 `/assets/icon-sms.png`，否则继承 `BARK_ICON` |
+| `BARK_CALL_ICON` | 通话专属图标 HTTPS URL（同样支持 `none` 关闭） | 未改 `BARK_ICON` 时为 `/assets/icon-call.png`，否则继承 `BARK_ICON` |
+| `BARK_ENCRYPTION_KEY` | 32 位可见 ASCII 字符，需与 Bark App 内配置一致 | 启用时必填 |
+| `BARK_TIMEOUT_MILLIS` | Bark 单次请求超时（毫秒） | `10000` |
+| `BARK_MESSAGE_LINK_TTL_SECONDS` | 长消息一次性阅读链接有效期（秒） | `600` |
+
+#### 实时语音通话转发配置
+
+| 变量 | 说明 | 默认值 |
+| :--- | :--- | :--- |
+| `CALL_RINGING_TTL_SECONDS` | 响铃未接听会话自动过期时间（秒） | `120` |
+| `CALL_ACTIVE_TTL_SECONDS` | 接通中会话最大存活时间（秒） | `7200` |
+
+生成 32 字符 Bark 加密密钥：
 
 ```shell
 openssl rand -base64 24
 ```
 
-In the Bark app, open **Push Encryption**, select `AES256`, `GCM`, and `noPadding`, enter the same key, and enter any 12-character IV. RenKei generates a fresh IV for every push and sends it with the encrypted payload, so the saved IV is only a setup placeholder.
+在 iPhone 的 Bark App 中打开 **推送加密**，选择 `AES256`、`GCM`、`noPadding`，填入相同的 32 字符密钥，IV 填任意 12 位占位字符即可（RenKei 每次推送都会下发新的随机 IV）。
 
-`BARK_PUBLIC_BASE_URL` and `BARK_BASE_URL` must use HTTPS in production. Plain HTTP is accepted only for loopback development URLs.
+---
 
-The Bark device key is a bearer secret. Do not put it in logs, URLs, or source control. The backend sends it in a JSON body over HTTPS. The message encryption key is loaded from the environment and is never sent to Bark.
+## 实时双向语音通话转发（WebSocket PCM）
 
-### Register a Bark target
+后端提供零 WebRTC / TURN 依赖的轻量双向语音中继：
 
-Install Bark on the receiving iPhone and copy its device key. Register the key for the authenticated iOS device:
+1. Android 来电触发 `POST /call/sessions`（JWT 鉴权），后端创建会话并通过 Bark 推送 `call=1`、`level=timeSensitive`、使用 `BARK_CALL_GROUP` 和 `BARK_CALL_ICON` 的来电通知，链接指向 `/call#<webToken>`。
+2. Android 连接 `WSS /call/ws/android/{sessionId}`（JWT 鉴权）。
+3. iPhone 点击通知在 Safari 打开 `/call`，前端调用 `POST /call/redeem` 兑换临时 `wsToken` 并连接 `WSS /call/ws/web/{sessionId}`，发送首帧 `{"type":"auth","token":"..."}` 完成握手。
+4. 双方通过 **Text 帧** 交换控制信令（`ready`、`peer`、`accept`、`reject`、`hangup`、`dtmf`、`state`、`ended`），通过 **Binary 帧** 双向透传 16 kHz 单声道 16-bit Little-Endian PCM 原始音频帧（每帧 20ms / 640 字节）。
 
-```http
-PUT /notification-target/bark
-Authorization: Bearer <device-jwt>
-Content-Type: application/json
+---
 
-{"deviceKey":"<bark-device-key>"}
-```
+## 主要 API 速览
 
-The authenticated device must be registered with platform `IOS`. Remove its target with:
+### 公开路由
+- `GET /assets/icon.png`、`/assets/icon-sms.png`、`/assets/icon-call.png` — 内置通知与网页图标
+- `GET /notification-message`、`POST /notification-message/redeem` — 一次性长消息查看页与令牌兑换
+- `GET /call`、`POST /call/redeem`、`WS /call/ws/web/{sessionId}` — Safari 语音通话接听页与 WebSocket 端点
 
-```http
-DELETE /notification-target/bark
-Authorization: Bearer <device-jwt>
-```
+### Basic 鉴权路由
+- `POST /device/regist` — 注册设备并签发 JWT
+- `PATCH /device/unregist/{unique_id}` — 注销设备
 
-### Subscribe and send
-
-The publisher is identified by its device ID, while the authenticated JWT identifies the subscriber:
-
-```http
-POST /subscription/{publisher_device_id}
-Authorization: Bearer <device-jwt>
-```
-
-The endpoint is idempotent. `DELETE` on the same path removes the subscription. When the publisher later calls `POST /message/send`, every subscribed iOS device with a Bark target receives either the encrypted full message or an encrypted preview with a one-time full-message link.
-
-Bark transport failures and temporary HTTP or Bark response codes (`429` and `5xx`) are retried up to three times with exponential backoff. Permanent failures are logged without exposing the device key.
+### JWT 鉴权路由
+- `PATCH /device/public-key` — 同步设备新公钥
+- `POST /message/send`、`POST /message/send-test`、`GET /message/{message_id}` — 加密消息上报、校验与读取（`MessageRequest` 支持可选 `category`: `SMS` / `CALL` / `TEST`）
+- `PUT /notification-target/bark`、`DELETE /notification-target/bark` — 绑定 / 解绑 iOS 设备的 Bark `deviceKey`
+- `POST /subscription/{publisher_device_id}`、`DELETE /subscription/{publisher_device_id}` — 订阅 / 取消订阅发布端设备（幂等）
+- `POST /call/sessions`、`POST /call/sessions/{sessionId}/ended`、`WS /call/ws/android/{sessionId}` — Android 端创建/结束语音通话会话与 PCM 中继
