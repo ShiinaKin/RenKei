@@ -120,6 +120,21 @@ class CallSignalingTest {
         assertEquals(null, transaction(db) { NotificationOutbox.claim(Long.MAX_VALUE) })
         worker.close()
 
+        var now = 0L
+        CallSessionManager(clock = { now }).use { manager ->
+            val session = manager.createSession("phone", "caller", "AUTO")
+            val tokenFor: suspend (String) -> String? = { manager.issueWebToken(session.sessionId, it) }
+            sent.clear()
+            now = session.expiresAtEpochMillis
+            val expired = dispatcher.notifyIncomingCall("phone", session.sessionId, "caller", tokenFor, "expired")
+            assertEquals(CallDeliverySummary(0, 0), expired)
+            manager.endSession(session.sessionId, "ended")
+            val ended = dispatcher.notifyIncomingCall("phone", session.sessionId, "caller", tokenFor, "ended")
+            assertEquals(CallDeliverySummary(0, 0), ended)
+            assertTrue(sent.isEmpty())
+            assertEquals(null, transaction(db) { NotificationOutbox.claim(Long.MAX_VALUE) })
+        }
+
         // Android's fallback reached the server before the delayed voice session request.
         sent.clear()
         val fallback = Message(deviceUniqueID = "phone", title = "caller", previewContent = "来电", content = "来电", timestamp = 1)

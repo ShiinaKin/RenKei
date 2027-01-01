@@ -80,13 +80,16 @@ class CallSessionManager(
 
     // Each Bark target gets a separate invitation. An invitation can open a ringing
     // page, but cannot recreate the secret of a browser that already answered.
-    suspend fun issueWebToken(sessionId: String, subscriber: String): String {
-        val record = checkNotNull(sessions[sessionId])
-        val token = sessionId + "." + randomToken(TOKEN_BYTES)
-        record.mutex.withLock {
+    suspend fun issueWebToken(sessionId: String, subscriber: String): String? {
+        val record = sessions[sessionId] ?: return null
+        return record.mutex.withLock {
+            if (sessions[sessionId] !== record || !record.live(clock()) || record.state != CallSessionState.RINGING) {
+                return@withLock null
+            }
+            val token = sessionId + "." + randomToken(TOKEN_BYTES)
             record.invitations[digest(token)] = subscriber
+            token
         }
-        return token
     }
 
     suspend fun redeemWebToken(token: String): RedeemCallSessionResponse? {

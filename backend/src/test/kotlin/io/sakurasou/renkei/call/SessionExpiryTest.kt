@@ -15,7 +15,7 @@ class SessionExpiryTest {
         val manager = CallSessionManager()
         try {
             val session = manager.createSession("device", "caller", "AUTO")
-            val invite = manager.issueWebToken(session.sessionId, "ios")
+            val invite = checkNotNull(manager.issueWebToken(session.sessionId, "ios"))
             val ticket = checkNotNull(manager.redeemWebToken(invite)).wsToken
             val second = checkNotNull(manager.redeemWebToken(invite)).wsToken
             val controls = mutableListOf<String>()
@@ -55,7 +55,7 @@ class SessionExpiryTest {
                 override suspend fun closeQuietly(reason: String) = stop()
                 override fun stop() { closed.complete(Unit) }
             }
-            val invite = manager.issueWebToken(session.sessionId, "ios")
+            val invite = checkNotNull(manager.issueWebToken(session.sessionId, "ios"))
             manager.attachWebPeer(session.sessionId, peer, checkNotNull(manager.redeemWebToken(invite)).wsToken)
             now = session.expiresAtEpochMillis
             manager.relayControlFromWeb(session.sessionId, peer, """{"type":"accept"}""")

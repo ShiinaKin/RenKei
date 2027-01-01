@@ -2,6 +2,8 @@ package io.sakurasou.renkei.call.quic
 
 import io.netty.buffer.ByteBuf
 import io.netty.buffer.Unpooled
+import io.netty.channel.ChannelFuture
+import io.netty.channel.ChannelFutureListener
 import io.netty.channel.ChannelHandlerContext
 import io.netty.channel.ChannelInboundHandlerAdapter
 import io.netty.handler.codec.ByteToMessageDecoder
@@ -18,9 +20,12 @@ import io.sakurasou.renkei.call.CallControlMessage
 import io.sakurasou.renkei.call.CallPeerTransport
 import io.sakurasou.renkei.call.CallSessionManager
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.resume
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import org.slf4j.LoggerFactory
 
@@ -67,6 +72,13 @@ internal class WebTransportSessionRegistry {
     }
 }
 
+private suspend fun ChannelFuture.awaitSuccess(): Boolean =
+    suspendCancellableCoroutine { continuation ->
+        val listener = ChannelFutureListener { continuation.resume(it.isSuccess) }
+        addListener(listener)
+        continuation.invokeOnCancellation { removeListener(listener) }
+    }
+
 internal class NettyWebTransportPeer(
     private val quicChannel: QuicChannel,
     private val controlStream: QuicStreamChannel,
@@ -94,8 +106,19 @@ internal class NettyWebTransportPeer(
         text: String,
         reason: String,
     ) {
-        sendControl(text)
-        closeQuietly(reason)
+        try {
+            if (!controlStream.isActive) return
+            // The CONNECT stream owns the WebTransport session. Keep it open while
+            // the browser drains the final control frame and closes its side.
+            withTimeoutOrNull(END_DRAIN_TIMEOUT_MS) {
+                val frame = Unpooled.copiedBuffer(text + "\n", Charsets.UTF_8)
+                if (!controlStream.writeAndFlush(frame).awaitSuccess()) return@withTimeoutOrNull
+                if (!controlStream.shutdownOutput().awaitSuccess()) return@withTimeoutOrNull
+                connectStream.closeFuture().awaitSuccess()
+            }
+        } finally {
+            stop()
+        }
     }
 
     override suspend fun closeQuietly(reason: String) {
@@ -109,6 +132,10 @@ internal class NettyWebTransportPeer(
         if (connectStream.isActive) {
             connectStream.close()
         }
+    }
+
+    private companion object {
+        const val END_DRAIN_TIMEOUT_MS = 1_500L
     }
 }
 

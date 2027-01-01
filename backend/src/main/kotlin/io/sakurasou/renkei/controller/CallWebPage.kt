@@ -180,6 +180,7 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
     const PCM_SAMPLE_RATE = 16000;
     const PCM_FRAME_SAMPLES = 320;
     const WT_CONNECT_TIMEOUT_MS = 3500;
+    const WT_CONTROL_DRAIN_MS = 250;
 
     const TOKEN_CACHE_KEY = 'renkei-call-token';
     function readCachedToken() {
@@ -277,13 +278,15 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
 
     function startTimer() {
       if (timerHandle) return;
-      callStartedAt = Date.now();
-      timerHandle = setInterval(() => {
+      if (!callStartedAt) callStartedAt = Date.now();
+      function updateTimer() {
         const sec = Math.floor((Date.now() - callStartedAt) / 1000);
         const mm = String(Math.floor(sec / 60)).padStart(2, '0');
         const ss = String(sec % 60).padStart(2, '0');
         timerEl.textContent = mm + ':' + ss;
-      }, 500);
+      }
+      updateTimer();
+      timerHandle = setInterval(updateTimer, 500);
     }
 
     function packAudioPacket(codecTag, seq, payloadBytes) {
@@ -703,7 +706,12 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
             }
             endBtn.disabled = false;
             if (msg.state === 'ACTIVE') {
-              handleControlMessage({ type: 'state', state: 'OFFHOOK', codec: msg.codec });
+              handleControlMessage({
+                type: 'state', state: 'OFFHOOK', codec: msg.codec,
+                audioMode: msg.audioMode || session.audioMode, detail: '通话已恢复',
+              });
+            } else {
+              statusDetail.textContent = '连接已恢复，等待手机接通…';
             }
             return;
           }
@@ -762,8 +770,11 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
           }
           break;
         case 'error':
-          if (accepting || isAccepted) markEnded('手机端音频异常，麦克风已关闭');
-          showError(msg.message || '手机端音频通道异常');
+          if (accepting || isAccepted) {
+            markEnded(msg.message || '手机端音频异常，麦克风已关闭');
+          } else {
+            showError(msg.message || '手机端音频通道异常');
+          }
           break;
         case 'ended': {
           const reasons = {
@@ -806,7 +817,9 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
 
         sendControl({ type: 'auth', token: session.wsToken });
 
+        let drainTimer = null;
         function disconnected() {
+          if (drainTimer !== null) clearTimeout(drainTimer);
           if (candidate !== wt || isEnded) return;
           if (transportReady) {
             transportLost();
@@ -848,7 +861,14 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
           } catch (_) {}
         })();
 
-        candidate.closed.then(disconnected, disconnected);
+        // The session can report closure before queued control bytes reach the
+        // reader. Let it handle "ended" first, with a bound for stalled reads.
+        function sessionClosed() {
+          if (candidate !== wt || isEnded) return;
+          if (isAccepted) stopAudio();
+          drainTimer = setTimeout(disconnected, WT_CONTROL_DRAIN_MS);
+        }
+        candidate.closed.then(sessionClosed, sessionClosed);
 
         updateMetrics();
         return true;

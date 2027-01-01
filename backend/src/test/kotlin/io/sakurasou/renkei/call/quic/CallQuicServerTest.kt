@@ -147,7 +147,8 @@ class CallQuicServerTest {
             try {
                 val created = sessionManager.createSession("android-1", "+86 13800138000", "TELEPHONY_DIRECT")
                 assertEquals("https://wt.example.com:8443", created.quicUrl)
-                val redeemed = assertNotNull(sessionManager.redeemWebToken(sessionManager.issueWebToken(created.sessionId, "ios")))
+                val invite = assertNotNull(sessionManager.issueWebToken(created.sessionId, "ios"))
+                val redeemed = assertNotNull(sessionManager.redeemWebToken(invite))
                 assertEquals("https://wt.example.com:8443/call/wt/web/${created.sessionId}", redeemed.wtUrl)
 
                 val androidJwt =
@@ -295,6 +296,7 @@ class CallQuicServerTest {
 
                 // Send Extended CONNECT (:protocol = webtransport)
                 val connectStatusFuture = CompletableFuture<String>()
+                val connectInputClosed = CompletableFuture<Unit>()
                 val connectStream =
                     Http3
                         .newRequestStream(
@@ -314,7 +316,9 @@ class CallQuicServerTest {
                                     ReferenceCountUtil.release(frame)
                                 }
 
-                                override fun channelInputClosed(ctx: ChannelHandlerContext) = Unit
+                                override fun channelInputClosed(ctx: ChannelHandlerContext) {
+                                    connectInputClosed.complete(Unit)
+                                }
                             },
                         ).get(5, TimeUnit.SECONDS)
                 val connectHeaders =
@@ -401,6 +405,14 @@ class CallQuicServerTest {
                 webQuic.writeAndFlush(outWebBuf).sync()
                 val receivedOnAndroid = assertNotNull(androidDatagrams.poll(5, TimeUnit.SECONDS))
                 assertContentEquals(txOpusPacket, receivedOnAndroid)
+
+                // Keep CONNECT alive until the browser has consumed the final control line.
+                sessionManager.endSession(created.sessionId, "transferred")
+                val ended = json.decodeFromString<CallControlMessage>(assertNotNull(webControls.poll(5, TimeUnit.SECONDS)))
+                assertEquals("ended", ended.type)
+                assertEquals("transferred", ended.reason)
+                assertFalse(connectInputClosed.isDone)
+                connectStream.close().sync()
 
                 androidQuic.close().sync()
                 webQuic.close().sync()

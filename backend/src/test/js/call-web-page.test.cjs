@@ -91,7 +91,7 @@ function openPage() {
   run("session = {sessionId: 's', wsToken: 'page-secret'}; connectWebSocket(); ws.onopen()");
   const control = data => sockets.at(-1).onmessage({ data: JSON.stringify(data) });
   control({ type: 'ready', state: 'RINGING', codec: 'pcm' });
-  return { run, frames, control, sockets, stops: () => stops };
+  return { run, frames, control, sockets, browser, stops: () => stops };
 }
 
 test('ignore only dismisses this browser', () => {
@@ -125,14 +125,18 @@ test('owner reconnects with original ticket, never repeats accept, then hands of
   const { run, control, frames, sockets, stops } = openPage();
   try {
     await run('acceptBtn.onclick()');
+    run('Date.now = () => 10000');
     control({ type: 'state', state: 'OFFHOOK' });
     sockets[0].onclose();
+    run('Date.now = () => 18000');
     assert.equal(stops(), 1);
     assert.equal(run('acceptBtn.textContent'), '重新连接');
     assert.equal(run('audioConfirmed'), false);
     await run('acceptBtn.onclick()');
     sockets[1].onopen();
-    control({ type: 'ready', state: 'ACTIVE', codec: 'pcm' });
+    control({ type: 'ready', state: 'ACTIVE', codec: 'pcm', audioMode: 'SPEAKERPHONE' });
+    assert.match(run('statusDetail.textContent'), /免提声学回环.*通话已恢复/);
+    assert.equal(run('timerEl.textContent'), '00:08');
     sockets[0].onclose();
     assert.equal(run('audioConfirmed'), true);
     assert.deepEqual(frames.map(f => f.type), ['auth', 'accept', 'auth']);
@@ -148,4 +152,76 @@ test('owner reconnects with original ticket, never repeats accept, then hands of
   } finally {
     run("markEnded('test')");
   }
+});
+
+test('codec mismatch reports the server reason and releases the microphone', async () => {
+  const { run, control, stops } = openPage();
+  control({ type: 'ready', state: 'TRANSFER', codec: 'pcm' });
+  await run('acceptBtn.onclick()');
+  control({ type: 'error', message: '设备不支持当前通话编码' });
+  assert.equal(run('statusDetail.textContent'), '设备不支持当前通话编码');
+  assert.equal(run('errorText.textContent'), '');
+  assert.equal(stops(), 1);
+});
+
+async function openTransport() {
+  const page = openPage();
+  const { browser, run } = page;
+  let closed, deliver, fallbacks = 0;
+  const control = { read: () => new Promise(resolve => { deliver = resolve; }) };
+  const writer = { async write() {}, async close() {}, releaseLock() {} };
+  browser.WebTransport = class {
+    ready = Promise.resolve();
+    closed = new Promise(resolve => { closed = resolve; });
+    datagrams = {
+      readable: { getReader: () => ({ read: () => new Promise(() => {}) }) },
+      writable: { getWriter: () => writer },
+    };
+    async createBidirectionalStream() {
+      return { readable: { getReader: () => control }, writable: { getWriter: () => writer } };
+    }
+    close() { closed(); }
+  };
+  browser.fallback = () => { fallbacks++; };
+  run("closeTransport(); session.wtUrl = 'https://example.test/wt'; bootstrap = fallback");
+  assert.equal(await run('connectWebTransport()'), true);
+  return {
+    ...page,
+    closed,
+    fallbacks: () => fallbacks,
+    deliver: msg => deliver({ value: new TextEncoder().encode(JSON.stringify(msg) + '\n'), done: false }),
+  };
+}
+
+for (const reason of ['transferred', 'answered_elsewhere']) {
+  test('WebTransport closure before final control bytes preserves ' + reason, async () => {
+    const { run, deliver, closed, fallbacks, stops } = await openTransport();
+    const active = reason === 'transferred';
+    try {
+      if (active) {
+        run("handleControlMessage({type:'ready',state:'RINGING',codec:'pcm'})");
+        await run('acceptBtn.onclick()');
+        run("handleControlMessage({type:'state',state:'OFFHOOK'})");
+      }
+      closed();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(stops(), active ? 1 : 0);
+      deliver({ type: 'ended', reason });
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(run('isEnded'), true);
+      assert.equal(run('resumeTimer'), null);
+      assert.equal(fallbacks(), 0);
+      assert.equal(run('statusDetail.textContent'), active ? '通话已转接至其他设备' : '已在其他设备接听');
+    } finally {
+      run("markEnded('test')");
+    }
+  });
+}
+
+test('closed WebTransport with a stalled reader still falls back once', async () => {
+  const { run, closed, fallbacks } = await openTransport();
+  closed();
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setTimeout(resolve, run('WT_CONTROL_DRAIN_MS') + 50));
+  assert.equal(fallbacks(), 1);
 });

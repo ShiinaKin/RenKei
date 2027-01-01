@@ -34,7 +34,7 @@ class CallNotificationDispatcher(
         publisherDeviceId: String,
         sessionId: String,
         callerNumber: String,
-        webTokenFor: suspend (String) -> String,
+        webTokenFor: suspend (String) -> String?,
         eventId: String? = null,
     ): CallDeliverySummary =
         coroutineScope {
@@ -58,30 +58,10 @@ class CallNotificationDispatcher(
 
             val results = jobs.map { (subscriberId, job) ->
                 async {
-                    val callUrl = barkConfig?.callURL(webTokenFor(subscriberId))?.toString()
-                    val notification =
-                        BarkNotification(
-                            title = "来电：$callerNumber",
-                            body =
-                                if (callUrl != null) {
-                                    "点击打开 RenKei 实时语音通话页接听或忽略"
-                                } else {
-                                    "收到来自 $callerNumber 的来电（未配置 BARK_PUBLIC_BASE_URL，无法附带通话链接）"
-                                },
-                            url = callUrl,
-                            group = barkConfig?.callGroup,
-                            icon = barkConfig?.callIcon?.toString(),
-                            suppressDefaultIcon = barkConfig != null && barkConfig.callIcon == null,
-                            call = true,
-                            level = "timeSensitive",
-                            notificationId = "renkei-call-$sessionId",
-                        )
-
-                    val push = if (job == null) notification else notification.copy(
-                        idempotencyKey = job.deliveryKey(now),
-                        notificationId = "renkei-message-" + job.messageId,
-                    )
-                    val outcome = sendOne(publisherDeviceId, subscriberId, job, push)
+                    val outcome = sendOne(publisherDeviceId, subscriberId, job) {
+                        val token = webTokenFor(subscriberId) ?: return@sendOne null
+                        incomingNotification(callerNumber, sessionId, token, job, now)
+                    }
                     if (job != null) checkNotNull(messageStore).acknowledge(job, outcome)
                     outcome
                 }
@@ -92,17 +72,44 @@ class CallNotificationDispatcher(
             )
         }
 
+    private fun incomingNotification(
+        callerNumber: String,
+        sessionId: String,
+        token: String,
+        job: Delivery?,
+        now: Long,
+    ): BarkNotification {
+        val url = barkConfig?.callURL(token)?.toString()
+        return BarkNotification(
+            title = "来电：$callerNumber",
+            body = if (url != null) {
+                "点击打开 RenKei 实时语音通话页接听或忽略"
+            } else {
+                "收到来自 $callerNumber 的来电（未配置 BARK_PUBLIC_BASE_URL，无法附带通话链接）"
+            },
+            url = url,
+            group = barkConfig?.callGroup,
+            icon = barkConfig?.callIcon?.toString(),
+            suppressDefaultIcon = barkConfig != null && barkConfig.callIcon == null,
+            call = true,
+            level = "timeSensitive",
+            idempotencyKey = job?.deliveryKey(now),
+            notificationId = if (job == null) "renkei-call-$sessionId" else "renkei-message-" + job.messageId,
+        )
+    }
+
     private suspend fun sendOne(
         publisher: String,
         subscriber: String,
         job: Delivery?,
-        notification: BarkNotification,
+        notification: suspend () -> BarkNotification?,
     ): Outcome {
         return try {
             if (job != null && !subscribeRelationDAO.isSubscribed(publisher, subscriber)) return Outcome.SKIPPED
             val key = notificationTargetDAO.getTarget(subscriber, NotificationProvider.BARK)
                 ?: return Outcome.SKIPPED
-            when (val result = barkNotifier.notifyNewMessage(key, job?.messageId ?: CALL_PUSH_ID, notification)) {
+            val push = notification() ?: return Outcome.SKIPPED
+            when (val result = barkNotifier.notifyNewMessage(key, job?.messageId ?: CALL_PUSH_ID, push)) {
                 is BarkPushResult.Accepted -> Outcome.SENT
                 is BarkPushResult.Rejected -> if (result.isRetryable) Outcome.RETRY else Outcome.FAILED
                 BarkPushResult.Disabled -> Outcome.SKIPPED

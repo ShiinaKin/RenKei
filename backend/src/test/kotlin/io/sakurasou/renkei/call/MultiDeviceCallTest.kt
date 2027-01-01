@@ -41,7 +41,7 @@ class MultiDeviceCallTest {
         val manager = CallSessionManager(clock = { now })
         val id = manager.createSession("phone", "caller", "AUTO").sessionId
         val phone = Peer()
-        suspend fun invite(subscriber: String) = manager.issueWebToken(id, subscriber)
+        suspend fun invite(subscriber: String) = checkNotNull(manager.issueWebToken(id, subscriber))
         suspend fun redeem(invite: String) = checkNotNull(manager.redeemWebToken(invite))
         suspend fun open(key: String) = Peer().also { assertTrue(manager.attachWebPeer(id, it, key)) }
         suspend fun send(peer: Peer, type: String, codec: String = "opus") {
