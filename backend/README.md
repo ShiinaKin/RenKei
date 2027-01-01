@@ -1,6 +1,6 @@
 # RenKei Backend
 
-RenKei 的自托管后端服务（基于 Ktor CIO + Exposed + SQLite + WebSockets），负责设备注册与公钥管理、订阅关系维护、端到端加密 Bark 通知推送（短信与通话按分组/图标独立分流），以及轻量级 16 kHz PCM 实时双向语音通话中继与 Safari 接听网页。
+RenKei 的自托管后端服务（基于 Ktor CIO + Netty 4.2 QUIC/HTTP3 + Exposed + SQLite + WebSockets），负责设备注册与公钥管理、订阅关系维护、端到端加密 Bark 通知推送（短信与通话按分组/图标独立分流），以及支持 **QUIC / WebTransport + Opus**（并自动兼容回退至 WSS / PCM16）的实时双向语音通话中继与 Safari 接听网页。
 
 ## 构建与运行
 
@@ -22,14 +22,16 @@ docker build -t renkei-backend .
 docker run --rm \
   --name renkei-backend \
   -p 8080:8080 \
+  -p 8443:8443/udp \
   --env-file .env \
   -e DATABASE_URL=jdbc:sqlite:/app/data/renkei.db \
   -e JAVA_OPTS="-Xms128m -Xmx512m" \
   -v renkei-data:/app/data \
+  -v /path/to/certs:/app/certs:ro \
   renkei-backend
 ```
 
-Dockerfile 使用 `eclipse-temurin:25-jdk` 编译 Fat JAR，并在 `eclipse-temurin:25-jre` 中运行；敏感配置均在运行时通过环境变量注入，`.env` 已排除在构建上下文之外。
+Dockerfile 使用 `eclipse-temurin:25-jdk` 编译 Fat JAR（已内置 `linux-x86_64`、`linux-aarch_64` 与 `osx-aarch_64` 的 Netty Quiche 原生库），并在 `eclipse-temurin:25-jre` 中运行；敏感配置均在运行时通过环境变量注入，`.env` 已排除在构建上下文之外。
 
 也可使用 Docker Compose：
 
@@ -101,6 +103,12 @@ Android 宿主机 -> POST /message/send -> 订阅关系查询
 | :--- | :--- | :--- |
 | `CALL_RINGING_TTL_SECONDS` | 响铃未接听会话自动过期时间（秒） | `120` |
 | `CALL_ACTIVE_TTL_SECONDS` | 接通中会话最大存活时间（秒） | `7200` |
+| `CALL_QUIC_ENABLED` | 设为 `true` 启用内置 Netty 4.2 QUIC / WebTransport 服务器 | `false` |
+| `CALL_QUIC_HOST` | QUIC UDP 监听地址 | `0.0.0.0` |
+| `CALL_QUIC_PORT` | QUIC UDP 监听端口 | `8443` |
+| `CALL_QUIC_PUBLIC_URL` | 公网可直连的 HTTPS Origin（如 `https://wt.example.com:8443`）；若启用 Cloudflare 必须为灰云 DNS Only | 启用 QUIC 时必填 |
+| `CALL_QUIC_CERT_PATH` | PEM 格式 TLS 证书链路径（含中间证书，需覆盖 `CALL_QUIC_PUBLIC_URL` 域名） | 启用 QUIC 时必填 |
+| `CALL_QUIC_KEY_PATH` | PEM 格式 TLS 私钥路径（PKCS#8） | 启用 QUIC 时必填 |
 
 生成 32 字符 Bark 加密密钥：
 
@@ -112,14 +120,14 @@ openssl rand -base64 24
 
 ---
 
-## 实时双向语音通话转发（WebSocket PCM）
+## 实时双向语音通话转发（Netty QUIC/WebTransport + Opus，自动回退 WSS/PCM）
 
-后端提供零 WebRTC / TURN 依赖的轻量双向语音中继：
+后端提供零 WebRTC / TURN 依赖的轻量双向语音中继，并支持同一通话内 **QUIC ↔ WebTransport**、**QUIC ↔ WSS**、**WSS ↔ WSS** 混合互联：
 
-1. Android 来电触发 `POST /call/sessions`（JWT 鉴权），后端创建会话并通过 Bark 推送 `call=1`、`level=timeSensitive`、使用 `BARK_CALL_GROUP` 和 `BARK_CALL_ICON` 的来电通知，链接指向 `/call#<webToken>`。
-2. Android 连接 `WSS /call/ws/android/{sessionId}`（JWT 鉴权）。
-3. iPhone 点击通知在 Safari 打开 `/call`，前端调用 `POST /call/redeem` 兑换临时 `wsToken` 并连接 `WSS /call/ws/web/{sessionId}`，发送首帧 `{"type":"auth","token":"..."}` 完成握手。
-4. 双方通过 **Text 帧** 交换控制信令（`ready`、`peer`、`accept`、`reject`、`hangup`、`dtmf`、`state`、`ended`），通过 **Binary 帧** 双向透传 16 kHz 单声道 16-bit Little-Endian PCM 原始音频帧（每帧 20ms / 640 字节）。
+1. Android 来电触发 `POST /call/sessions`（JWT 鉴权），后端创建会话（返回 `codec` 与可选 `quicUrl`）并通过 Bark 推送 `call=1`、`level=timeSensitive`、使用 `BARK_CALL_GROUP` 和 `BARK_CALL_ICON` 的来电通知，链接指向 `/call#<webToken>`。
+2. Android 优先通过 **Kwik 原生 QUIC（ALPN `renkei-quic`）** 直连 `quicUrl`（双向流发送换行 JSON JWT 鉴权与控制信令，RFC 9221 Datagram 承载音频包）；若 UDP 受阻或未启用 QUIC，自动回退至 `WSS /call/ws/android/{sessionId}`。
+3. iPhone 点击通知在 Safari 打开 `/call`（若启用 QUIC，响应 CSP `connect-src` 自动放行 `CALL_QUIC_PUBLIC_URL` Origin），前端调用 `POST /call/redeem` 兑换临时 `wsToken` 与可选 `wtUrl`，优先建立 **HTTP/3 WebTransport（ALPN `h3`，Extended CONNECT `/call/wt/web/{sessionId}`）**，3.5 秒内未就绪或旧版浏览器不支持时自动回退至 `WSS /call/ws/web/{sessionId}`。
+4. 音频统一采用 6 字节帧头 `[codecTag(0x01=Opus | 0x02=PCM16), flags(0), uint32 seq BE, payload]`：优先协商 **Opus（48 kHz 单声道 24 kbps VoIP，20 ms 帧）**，浏览器或设备不支持时自动回退 16 kHz Int16LE PCM，并基于无符号序号窗口丢弃乱序/过时 UDP 包。
 
 ---
 

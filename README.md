@@ -13,7 +13,7 @@
 ## 核心特性
 
 - **端到端加密短信转发**：Android 端通过 Android Keystore 非对称加密上报短信，后端使用 AES-256-GCM 加密后通过 Bark 推送至 iPhone；超过 2 KiB 的长短信自动签发一次性阅读链接（令牌仅存于 URL Fragment，服务端仅存 SHA-256 摘要）。
-- **轻量实时双向语音通话转发（纯 WSS PCM）**：无需 WebRTC / STUN / TURN，基于 Ktor WebSocket 双向透传 16 kHz Int16LE PCM 音频流，通过 Bark `call=1` + `timeSensitive` 推送直达 iOS Safari Web Audio 接听页，支持接听、拒接、挂断、静音与 DTMF 拨号盘。
+- **轻量实时双向语音通话转发（Netty QUIC/WebTransport + Opus，自动回退 WSS/PCM）**：无需 WebRTC / STUN / TURN。后端内置 Netty 4.2 双 ALPN QUIC 引擎（`h3` HTTP/3 WebTransport 面向 Safari 26.4+ / Chrome，`renkei-quic` 原生 QUIC 面向 Android Kwik），音频默认采用 **Opus 48 kHz（24 kbps VoIP，20 ms 帧）** 经由 RFC 9221/9297 不可靠 QUIC Datagram 传输以消除 TCP 队头阻塞；若 UDP 受限或旧版浏览器不支持 WebTransport / WebCodecs，自动无缝回退至 Ktor WSS 与 16 kHz PCM16。通过 Bark `call=1` + `timeSensitive` 推送直达 iOS Safari 接听页，支持接听、拒接、挂断、静音与 DTMF 拨号盘。
 - **无外放纯软件通话直注（可选 KSU 模块）**：刷入本仓库 [ksu-module](ksu-module/README.md) 后解锁 `CAPTURE_AUDIO_OUTPUT` 与 `TELEPHONY_TX` 特权，直接采集 `VOICE_DOWNLINK` 并通过 `incall_music_uplink` 注入通话上行；未刷入模块时自动回退至免提声学回环模式。
 - **Bark 短信 / 通话独立分组与图标**：短信与通话默认拆分为独立通知分组（`RenKei 短信` / `RenKei 通话`）并配有三枚同系列毛玻璃图标（`/assets/icon.png`、`/assets/icon-sms.png`、`/assets/icon-call.png`），同时支持环境变量自定义覆盖。
 - **KernelSU Root 深度保活**：支持 Doze 白名单、AppOps、`oom_score_adj` 策略及 `/data/adb/service.d/renkei_keepalive.sh` 开机与被杀拉活看门狗，并在 App 内实时展示诊断心跳。
@@ -24,21 +24,22 @@
 ## 整体架构
 
 ```text
-┌───────────────────────────┐        HTTPS / WSS         ┌───────────────────────────┐
-│   Android 宿主机 (备机)    │ ─────────────────────────▶ │   RenKei Backend (Ktor)   │
-│  • 短信广播 & 来电识别角色  │ ◀───────────────────────── │  • SQLite + Exposed       │
-│  • Keystore 签名加密       │   16kHz PCM / JSON 控制帧  │  • Bark AES-256-GCM 推送  │
-│  • 通话音频直注 / 免提回环 │                            │  • /call & 长消息网页     │
-│  • KernelSU Root 保活守护  │                            │  • /assets/icon*.png 托管 │
-└───────────────────────────┘                            └─────────────┬─────────────┘
-                                                                       │
-                                              Bark 加密推送 (短信/通话分流) │ HTTPS + WSS
-                                                                       ▼
-                                                         ┌───────────────────────────┐
-                                                         │     iOS 主力机 (iPhone)    │
-                                                         │  • Bark 通知 (独立分组图标) │
-                                                         │  • Safari Web Audio 接听  │
-                                                         └───────────────────────────┘
+┌───────────────────────────┐   HTTPS + QUIC/UDP (or WSS)   ┌───────────────────────────────┐
+│   Android 宿主机 (备机)    │ ─────────────────────────────▶ │  RenKei Backend (Ktor + Netty) │
+│  • 短信广播 & 来电识别角色  │ ◀───────────────────────────── │  • SQLite + Exposed            │
+│  • Keystore 签名加密       │  Opus/PCM Datagram + JSON 控制 │  • Bark AES-256-GCM 推送       │
+│  • MediaCodec Opus + Kwik │                               │  • Netty 4.2 QUIC/WebTransport │
+│  • 通话音频直注 / 免提回环 │                               │  • /call & 长消息网页          │
+│  • KernelSU Root 保活守护  │                               │  • /assets/icon*.png 托管      │
+└───────────────────────────┘                               └───────────────┬───────────────┘
+                                                                            │
+                                                 Bark 加密推送 (短信/通话分流) │ HTTPS + WebTransport (or WSS)
+                                                                            ▼
+                                                            ┌───────────────────────────────┐
+                                                            │      iOS 主力机 (iPhone)       │
+                                                            │  • Bark 通知 (独立分组图标)     │
+                                                            │  • Safari WebTransport + Opus │
+                                                            └───────────────────────────────┘
 ```
 
 ---
@@ -47,8 +48,8 @@
 
 | 目录 | 说明 | 技术栈 |
 | :--- | :--- | :--- |
-| [`android-app/`](android-app) | Android 宿主机应用（短信/来电监听、实时语音桥接、KSU Root 保活、Miuix UI） | Kotlin 2.5、Gradle 9.9、Jetpack Compose + Miuix 0.9、Navigation 3、Hilt、Room 3、DataStore、OkHttp 5 |
-| [`backend/`](backend) | 自托管中继服务（设备注册、订阅关系、Bark 加密推送、WSS 语音中继与接听网页） | Kotlin 2.5、Ktor CIO、WebSockets、Exposed + SQLite、Docker |
+| [`android-app/`](android-app) | Android 宿主机应用（短信/来电监听、实时语音桥接、KSU Root 保活、Miuix UI） | Kotlin 2.5、Gradle 9.9、Jetpack Compose + Miuix 0.9、Navigation 3、Hilt、Room 3、DataStore、OkHttp 5、Kwik QUIC、MediaCodec Opus |
+| [`backend/`](backend) | 自托管中继服务（设备注册、订阅关系、Bark 加密推送、Netty QUIC/WebTransport + WSS 语音中继与接听网页） | Kotlin 2.5、Ktor CIO、Netty 4.2 QUIC/HTTP3、WebSockets、Exposed + SQLite、Docker |
 | [`ksu-module/`](ksu-module) | KernelSU `/system/priv-app` 特权模块模板与一键打包脚本 | KernelSU Module + `privapp-permissions` 白名单 |
 
 ---
@@ -64,13 +65,15 @@ cd backend
 docker build -t renkei-backend .
 docker run -d --name renkei-backend \
   -p 8080:8080 \
+  -p 8443:8443/udp \
   --env-file .env \
   -e DATABASE_URL=jdbc:sqlite:/app/data/renkei.db \
   -v renkei-data:/app/data \
+  -v /path/to/certs:/app/certs:ro \
   renkei-backend
 ```
 
-生产环境请通过反向代理提供 HTTPS 与 WebSocket（`Upgrade` / `Connection`）转发，并将 `BARK_PUBLIC_BASE_URL` 指向公网 HTTPS 域名。
+生产环境请通过反向代理提供 HTTPS 与 WebSocket（`Upgrade` / `Connection`）转发，并将 `BARK_PUBLIC_BASE_URL` 指向公网 HTTPS 域名；如需启用 **QUIC / WebTransport**，请将独立的直连子域名（如 `wt.example.com`，若用 Cloudflare 需设为灰云 DNS Only）指向宿主机并开放 `8443/udp`，同时配置 `CALL_QUIC_*` 环境变量与 TLS 证书。
 
 ### 2. 构建与安装 Android 端
 
@@ -90,7 +93,7 @@ docker run -d --name renkei-backend \
 安装后在应用内完成：
 1. **设置页**：填写服务器地址与端口，使用后端 Basic 鉴权注册设备。
 2. **权限页**：授予短信、通知、电话状态、麦克风、接听电话及**来电识别角色**；如使用 Root 保活，请在 KernelSU 管理器中为 RenKei 授予超级用户权限。
-3. **主页**：开启「转发守护」「KSU Root 保活」与「来电语音转发 (WSS)」。
+3. **主页**：开启「转发守护」「KSU Root 保活」与「来电语音转发（QUIC / WSS）」。
 
 ### 3. （可选）刷入 KernelSU 特权音频模块
 
