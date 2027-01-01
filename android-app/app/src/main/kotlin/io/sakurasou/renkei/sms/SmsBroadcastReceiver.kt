@@ -14,6 +14,8 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import dagger.hilt.android.AndroidEntryPoint
 import io.sakurasou.renkei.R
+import io.sakurasou.renkei.common.ContactNameResolver
+import io.sakurasou.renkei.common.formatContactDisplay
 import io.sakurasou.renkei.consumer.EventDatabaseListener
 import io.sakurasou.renkei.module.IoDispatcher
 import io.sakurasou.renkei.module.dao.SMSEventDAO
@@ -33,6 +35,9 @@ class SmsBroadcastReceiver : BroadcastReceiver() {
     lateinit var eventDatabaseListener: EventDatabaseListener
 
     @Inject
+    lateinit var contactNameResolver: ContactNameResolver
+
+    @Inject
     @IoDispatcher
     lateinit var ioDispatcher: CoroutineDispatcher
 
@@ -49,11 +54,11 @@ class SmsBroadcastReceiver : BroadcastReceiver() {
         val sender = messages.first().displayOriginatingAddress ?: "未知号码"
         val receivedAt = System.currentTimeMillis()
 
-        persistSms(sender, body, receivedAt)
-        showDebugNotification(context, sender, body, receivedAt)
+        persistSms(context.applicationContext, sender, body, receivedAt)
     }
 
     private fun persistSms(
+        context: Context,
         sender: String,
         body: String,
         receivedAt: Long,
@@ -61,6 +66,8 @@ class SmsBroadcastReceiver : BroadcastReceiver() {
         val pendingResult = goAsync()
         CoroutineScope(SupervisorJob() + ioDispatcher).launch {
             try {
+                val displaySender = formatContactDisplay(sender, contactNameResolver.resolveDisplayName(sender))
+                showDebugNotification(context, displaySender, body, receivedAt)
                 runCatching {
                     smsEventDao.saveSMSEvent(
                         SMSEvent(

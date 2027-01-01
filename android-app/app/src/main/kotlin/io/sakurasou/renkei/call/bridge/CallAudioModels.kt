@@ -45,6 +45,7 @@ enum class CallBridgePhase {
 data class CallBridgeSnapshot(
     val phase: CallBridgePhase = CallBridgePhase.IDLE,
     val callerNumber: String = "",
+    val callerName: String? = null,
     val sessionId: String? = null,
     val activeAudioMode: CallAudioMode? = null,
     val transportName: String? = null,

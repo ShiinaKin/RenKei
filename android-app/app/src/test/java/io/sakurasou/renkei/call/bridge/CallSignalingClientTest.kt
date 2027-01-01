@@ -64,7 +64,13 @@ class CallSignalingClientTest {
             )
 
             val response =
-                client.createSession(settings(), "+86 13800138000", CallAudioMode.TELEPHONY_DIRECT, "event-1")
+                client.createSession(
+                    settings = settings(),
+                    callerNumber = "+86 13800138000",
+                    audioMode = CallAudioMode.TELEPHONY_DIRECT,
+                    eventId = "event-1",
+                    callerName = "张三",
+                )
             val request = server.takeRequest()
             val body = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
 
@@ -76,6 +82,7 @@ class CallSignalingClientTest {
             assertEquals("/call/sessions", request.path)
             assertEquals("Bearer device-token", request.getHeader("Authorization"))
             assertEquals("+86 13800138000", body.getValue("callerNumber").jsonPrimitive.content)
+            assertEquals("张三", body.getValue("callerName").jsonPrimitive.content)
             assertEquals("TELEPHONY_DIRECT", body.getValue("audioMode").jsonPrimitive.content)
         }
 

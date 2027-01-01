@@ -24,6 +24,7 @@ import okhttp3.WebSocketListener
 data class CreateCallSessionRequest(
     val callerNumber: String,
     val audioMode: String,
+    val callerName: String? = null,
 )
 
 @Serializable
@@ -76,10 +77,16 @@ constructor(
         callerNumber: String,
         audioMode: CallAudioMode,
         eventId: String? = null,
+        callerName: String? = null,
     ): CreateCallSessionResponse =
         withContext(ioDispatcher) {
             require(settings.token.isNotBlank()) { "设备尚未注册，无法创建通话会话" }
-            val payload = CreateCallSessionRequest(callerNumber = callerNumber, audioMode = audioMode.name)
+            val payload =
+                CreateCallSessionRequest(
+                    callerNumber = callerNumber,
+                    audioMode = audioMode.name,
+                    callerName = callerName,
+                )
             val request =
                 Request
                     .Builder()

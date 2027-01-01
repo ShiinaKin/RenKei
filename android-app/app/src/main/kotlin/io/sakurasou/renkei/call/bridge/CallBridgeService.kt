@@ -1,5 +1,6 @@
 package io.sakurasou.renkei.call.bridge
 
+import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -7,6 +8,8 @@ import android.os.IBinder
 import android.telephony.TelephonyManager
 import android.util.Log
 import dagger.hilt.android.AndroidEntryPoint
+import io.sakurasou.renkei.common.ContactNameResolver
+import io.sakurasou.renkei.common.formatContactDisplay
 import io.sakurasou.renkei.consumer.EventDatabaseListener
 import io.sakurasou.renkei.module.dao.IncomingCallEventDAO
 import io.sakurasou.renkei.module.entity.BaseEvent
@@ -55,6 +58,9 @@ class CallBridgeService : Service() {
 
     @Inject
     lateinit var eventListener: EventDatabaseListener
+
+    @Inject
+    lateinit var contactNameResolver: ContactNameResolver
 
     // Exactly one session per Service lifetime. Never reuse listeners after shutdown.
     private val gate = CallAudioGate()
@@ -106,11 +112,16 @@ class CallBridgeService : Service() {
                 }
             ACTION_START_INCOMING, ACTION_START_TEST -> {
                 val caller = intent.getStringExtra(EXTRA_CALLER_NUMBER).orEmpty().ifBlank { "未知号码" }
+                val callerName = intent.getStringExtra(EXTRA_CALLER_NAME)?.trim()?.takeIf(String::isNotBlank)
                 val eventId = intent.getLongExtra(EXTRA_EVENT_ID, 0)
                 if (!gate.begin()) {
                     if (stopping.get()) {
                         val notification =
-                            CallBridgeNotificationFactory.createNotification(this, caller, ACTION_STOP)
+                            CallBridgeNotificationFactory.createNotification(
+                                this,
+                                formatContactDisplay(caller, callerName),
+                                ACTION_STOP,
+                            )
                         runCatching {
                             startForeground(
                                 CallBridgeNotificationFactory.NOTIFICATION_ID,
@@ -126,10 +137,13 @@ class CallBridgeService : Service() {
                 }
                 runCatching {
                     startBridgeSession(
-                        caller,
-                        intent.action == ACTION_START_TEST,
-                        eventId,
-                        intent.getStringExtra(EXTRA_DELIVERY_ID),
+                        BridgeStartRequest(
+                            callerNumber = caller,
+                            callerName = callerName,
+                            testMode = intent.action == ACTION_START_TEST,
+                            eventId = eventId,
+                            deliveryId = intent.getStringExtra(EXTRA_DELIVERY_ID),
+                        ),
                     )
                 }.onFailure { error ->
                     if (error is Error) throw error
@@ -162,36 +176,40 @@ class CallBridgeService : Service() {
         super.onDestroy()
     }
 
-    private fun startBridgeSession(
-        callerNumber: String,
-        testMode: Boolean,
-        eventId: Long,
-        deliveryId: String?,
-    ) {
+    private fun startBridgeSession(request: BridgeStartRequest) {
         audioStarted.set(false)
-        isTestSession = testMode
+        isTestSession = request.testMode
         sawCellularActivity = false
         preferredCodec = WireAudioCodec.OPUS
-        val notification = CallBridgeNotificationFactory.createNotification(this, callerNumber, ACTION_STOP)
+        val initialDisplay = formatContactDisplay(request.callerNumber, request.callerName)
+        val notification = CallBridgeNotificationFactory.createNotification(this, initialDisplay, ACTION_STOP)
         startForeground(
             CallBridgeNotificationFactory.NOTIFICATION_ID,
             notification,
             CallBridgeNotificationFactory.foregroundServiceType(this),
         )
-        _snapshot.value = startingSnapshot(callerNumber, testMode)
-        phoneStateMonitorActive = !testMode && callStateMonitor.start(::onCellularStateChanged)
+        _snapshot.value = startingSnapshot(request.callerNumber, request.callerName, request.testMode)
+        phoneStateMonitorActive = !request.testMode && callStateMonitor.start(::onCellularStateChanged)
         serviceScope.launch {
             runCatching {
                 val settings = settingsRepository.settings.first().also { currentSettings = it }
-                val mode =
-                    if (testMode) {
-                        CallAudioMode.SPEAKERPHONE
-                    } else {
-                        capabilityInspector.inspect().resolveEffectiveMode(settings.callAudioMode)
+                val resolvedCallerName =
+                    resolveSessionCallerName(request, contactNameResolver).also { name ->
+                        if (name != request.callerName) {
+                            _snapshot.update { it.copy(callerName = name) }
+                            if (!stopping.get()) {
+                                val label = formatContactDisplay(request.callerNumber, name)
+                                updateBridgeNotificationCaller(label, ACTION_STOP)
+                            }
+                        }
                     }
-                val created = signalingClient.createSession(settings, callerNumber, mode, deliveryId)
+                val mode = resolveSessionAudioMode(request.testMode, capabilityInspector, settings.callAudioMode)
+                val created =
+                    signalingClient.createSession(
+                        settings, request.callerNumber, mode, request.deliveryId, resolvedCallerName,
+                    )
                 val accepted = created.notifiedSubscribers > 0 || created.queuedSubscribers > 0
-                finishBridgeEvent(callEvents, eventListener, eventId, accepted)
+                finishBridgeEvent(callEvents, eventListener, request.eventId, accepted)
                 if (stopping.get()) {
                     signalingClient.notifySessionEnded(settings, created.sessionId, "cancelled")
                     return@launch
@@ -201,19 +219,17 @@ class CallBridgeService : Service() {
                 _snapshot.update { it.toRinging(created, mode) }
                 val opened =
                     signalingClient.openTransport(
-                        settings = settings,
-                        sessionId = created.sessionId,
-                        quicUrl = created.quicUrl,
-                        listener = createTransportListener(settings),
+                        settings, created.sessionId, created.quicUrl, createTransportListener(settings),
                     )
                 if (stopping.get()) opened.close("cancelled") else transport = opened
             }.onFailure { error ->
                 if (error is CancellationException) throw error
-                runCatching { finishBridgeEvent(callEvents, eventListener, eventId, false) }
+                runCatching { finishBridgeEvent(callEvents, eventListener, request.eventId, false) }
                     .onFailure { Log.w(TAG, "Unable to queue fallback call alert", it) }
                 if (stopping.get()) return@launch
                 Log.e(TAG, "Unable to start call bridge session", error)
-                _snapshot.value = failedSnapshot(callerNumber, testMode, error.message)
+                _snapshot.value =
+                    failedSnapshot(request.callerNumber, _snapshot.value.callerName, request.testMode, error.message)
                 shutdownSession(false, "startup_failed")
             }
         }
@@ -433,6 +449,7 @@ class CallBridgeService : Service() {
         private const val EXTRA_DELIVERY_ID = "delivery_id"
         private const val EXTRA_EVENT_ID = "incoming_event_id"
         private const val EXTRA_CALLER_NUMBER = "caller_number"
+        private const val EXTRA_CALLER_NAME = "caller_name"
 
         private val _snapshot = MutableStateFlow(CallBridgeSnapshot())
         val snapshot: StateFlow<CallBridgeSnapshot> = _snapshot.asStateFlow()
@@ -442,11 +459,13 @@ class CallBridgeService : Service() {
             callerNumber: String,
             eventId: Long,
             deliveryId: String,
+            callerName: String? = null,
         ): Boolean {
             val intent =
                 Intent(context, CallBridgeService::class.java)
                     .setAction(ACTION_START_INCOMING)
                     .putExtra(EXTRA_CALLER_NUMBER, callerNumber)
+                    .putExtra(EXTRA_CALLER_NAME, callerName)
                     .putExtra(EXTRA_EVENT_ID, eventId)
                     .putExtra(EXTRA_DELIVERY_ID, deliveryId)
             return runCatching { context.startForegroundService(intent) }
@@ -495,25 +514,71 @@ private fun CallTransport?.sendControlSafely(message: CallControlMessage) {
     }
 }
 
+private data class BridgeStartRequest(
+    val callerNumber: String,
+    val callerName: String?,
+    val testMode: Boolean,
+    val eventId: Long,
+    val deliveryId: String?,
+)
+
+private fun resolveSessionCallerName(
+    request: BridgeStartRequest,
+    contactNameResolver: ContactNameResolver,
+): String? =
+    if (request.testMode) {
+        null
+    } else {
+        request.callerName ?: contactNameResolver.resolveDisplayName(request.callerNumber)
+    }
+
+private fun resolveSessionAudioMode(
+    testMode: Boolean,
+    capabilityInspector: CallAudioCapabilityInspector,
+    preferredMode: CallAudioMode,
+): CallAudioMode =
+    if (testMode) {
+        CallAudioMode.SPEAKERPHONE
+    } else {
+        capabilityInspector.inspect().resolveEffectiveMode(preferredMode)
+    }
+
+private fun Context.updateBridgeNotificationCaller(
+    callerLabel: String,
+    stopAction: String,
+) {
+    runCatching {
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.notify(
+            CallBridgeNotificationFactory.NOTIFICATION_ID,
+            CallBridgeNotificationFactory.createNotification(this, callerLabel, stopAction),
+        )
+    }.onFailure { Log.d("CallBridgeService", "Unable to refresh bridge notification caller label", it) }
+}
+
 private fun startingSnapshot(
     callerNumber: String,
+    callerName: String?,
     testMode: Boolean,
 ): CallBridgeSnapshot =
     CallBridgeSnapshot(
         phase = CallBridgePhase.STARTING,
         callerNumber = callerNumber,
+        callerName = callerName,
         statusMessage = "正在创建语音转发会话并发送 Bark 来电提醒…",
         isTestSession = testMode,
     )
 
 private fun failedSnapshot(
     callerNumber: String,
+    callerName: String?,
     testMode: Boolean,
     errorMessage: String?,
 ): CallBridgeSnapshot =
     CallBridgeSnapshot(
         phase = CallBridgePhase.ERROR,
         callerNumber = callerNumber,
+        callerName = callerName,
         statusMessage = errorMessage ?: "创建语音转发会话失败",
         isTestSession = testMode,
     )

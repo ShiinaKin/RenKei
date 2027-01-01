@@ -14,6 +14,7 @@ import io.sakurasou.renkei.call.bridge.CallAudioCapabilities
 import io.sakurasou.renkei.call.bridge.CallAudioMode
 import io.sakurasou.renkei.call.bridge.CallBridgePhase
 import io.sakurasou.renkei.call.bridge.CallBridgeSnapshot
+import io.sakurasou.renkei.common.formatContactDisplay
 import io.sakurasou.renkei.ui.viewmodel.VoiceForwardingUiState
 import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
@@ -88,7 +89,7 @@ private fun ActiveCallBridgeSummary(
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Text(
-            text = "${snapshot.phaseLabel()} · ${snapshot.callerNumber}",
+            text = "${snapshot.phaseLabel()} · ${formatContactDisplay(snapshot.callerNumber, snapshot.callerName)}",
             style = MiuixTheme.textStyles.body1,
             fontWeight = FontWeight.Medium,
             color = if (isError) MiuixTheme.colorScheme.error else MiuixTheme.colorScheme.primary,

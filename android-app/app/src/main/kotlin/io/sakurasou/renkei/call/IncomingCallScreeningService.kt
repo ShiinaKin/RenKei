@@ -15,6 +15,8 @@ import androidx.core.content.ContextCompat
 import dagger.hilt.android.AndroidEntryPoint
 import io.sakurasou.renkei.R
 import io.sakurasou.renkei.call.bridge.CallBridgeService
+import io.sakurasou.renkei.common.ContactNameResolver
+import io.sakurasou.renkei.common.formatContactDisplay
 import io.sakurasou.renkei.consumer.EventDatabaseListener
 import io.sakurasou.renkei.data.SettingsRepository
 import io.sakurasou.renkei.module.IoDispatcher
@@ -40,6 +42,9 @@ class IncomingCallScreeningService : CallScreeningService() {
     lateinit var settingsRepository: SettingsRepository
 
     @Inject
+    lateinit var contactNameResolver: ContactNameResolver
+
+    @Inject
     @IoDispatcher
     lateinit var ioDispatcher: CoroutineDispatcher
 
@@ -58,19 +63,24 @@ class IncomingCallScreeningService : CallScreeningService() {
 
         val callerNumber = callDetails.callerNumber()
         val receivedAt = callDetails.creationTimeMillis.takeIf { it > 0L } ?: System.currentTimeMillis()
-        val receipt =
-            IncomingCallReceipt(
-                receivedAtEpochMillis = receivedAt,
-                callerNumber = callerNumber,
-            )
-
-        IncomingCallReceiptStore.record(applicationContext, receipt)
-        persistIncomingCall(receipt)
-        showDebugNotification(applicationContext, receipt)
+        persistIncomingCall(callerNumber, receivedAt)
     }
 
-    private fun persistIncomingCall(receipt: IncomingCallReceipt) {
+    private fun persistIncomingCall(
+        callerNumber: String,
+        receivedAt: Long,
+    ) {
         CoroutineScope(SupervisorJob() + ioDispatcher).launch {
+            val callerName = contactNameResolver.resolveDisplayName(callerNumber)
+            val receipt =
+                IncomingCallReceipt(
+                    receivedAtEpochMillis = receivedAt,
+                    callerNumber = callerNumber,
+                    callerName = callerName,
+                )
+            IncomingCallReceiptStore.record(applicationContext, receipt)
+            showDebugNotification(applicationContext, receipt)
+
             val settings = runCatching { settingsRepository.settings.first() }.getOrNull()
             val bridgeEnabled = settings != null && settings.callForwardingEnabled && settings.token.isNotBlank()
             runCatching {
@@ -89,6 +99,7 @@ class IncomingCallScreeningService : CallScreeningService() {
                             receipt.callerNumber,
                             id,
                             event.eventId,
+                            receipt.callerName,
                         )
                 if (!bridgeStarted) {
                     if (bridgeEnabled) incomingCallEventDAO.finishBridge(id, BaseEvent.Status.WAITING)
@@ -127,7 +138,7 @@ class IncomingCallScreeningService : CallScreeningService() {
                 .Builder(context, DEBUG_CHANNEL_ID)
                 .setSmallIcon(R.mipmap.ic_launcher)
                 .setContentTitle("RenKei 检测到来电")
-                .setContentText(receipt.callerNumber)
+                .setContentText(formatContactDisplay(receipt.callerNumber, receipt.callerName))
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setAutoCancel(true)
                 .build()

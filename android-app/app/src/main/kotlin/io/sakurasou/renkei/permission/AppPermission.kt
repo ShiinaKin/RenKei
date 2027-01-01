@@ -32,7 +32,7 @@ enum class AppPermission(
     CONTACTS_FOR_CALLS(
         manifestName = Manifest.permission.READ_CONTACTS,
         title = "覆盖联系人来电",
-        description = "Android 只有在授予此权限后，才会把通讯录号码交给来电筛选服务；RenKei 不读取或上传通讯录。",
+        description = "Android 只有在授予此权限后，才会把通讯录号码交给来电筛选服务；授权后 RenKei 也会在来电和短信到达时按号码匹配本地联系人姓名（不批量读取或上传通讯录）。",
         stage = "来电通知",
     ),
     RECORD_AUDIO(

@@ -29,6 +29,7 @@ import androidx.compose.ui.unit.dp
 import io.sakurasou.renkei.R
 import io.sakurasou.renkei.call.IncomingCallReceipt
 import io.sakurasou.renkei.call.bridge.CallAudioMode
+import io.sakurasou.renkei.common.formatContactDisplay
 import io.sakurasou.renkei.consumer.DaemonService
 import io.sakurasou.renkei.root.KeepAliveDiagnostics
 import io.sakurasou.renkei.root.RootAccessInfo
@@ -313,7 +314,7 @@ private fun IncomingCallReceipt?.description(): String =
         "尚未检测到测试来电。启用来电识别角色后，请从另一部手机拨打本机。"
     } else {
         val time = DateFormat.getDateTimeInstance().format(Date(receivedAtEpochMillis))
-        "$time\n$callerNumber"
+        "$time\n${formatContactDisplay(callerNumber, callerName)}"
     }
 
 @Preview(showBackground = true)

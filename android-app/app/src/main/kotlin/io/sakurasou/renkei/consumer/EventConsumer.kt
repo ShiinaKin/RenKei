@@ -1,5 +1,7 @@
 package io.sakurasou.renkei.consumer
 
+import io.sakurasou.renkei.common.ContactNameResolver
+import io.sakurasou.renkei.common.formatContactDisplay
 import io.sakurasou.renkei.crypto.CryptoKeyRepository
 import io.sakurasou.renkei.data.SettingsRepository
 import io.sakurasou.renkei.module.entity.IncomingCallEvent
@@ -23,22 +25,25 @@ constructor(
     private val settingsRepository: SettingsRepository,
     private val cryptoKeyRepository: CryptoKeyRepository,
     private val renkeiClient: RenkeiClient,
+    private val contactNameResolver: ContactNameResolver,
 ) {
     suspend fun isRegistered(): Boolean = settingsRepository.settings.first().token.isNotBlank()
 
     suspend fun onSMSEvent(event: SMSEvent) {
+        val displayTitle = formatContactDisplay(event.number, contactNameResolver.resolveDisplayName(event.number))
         send(
             eventId = event.eventId,
-            title = event.number,
+            title = displayTitle,
             content = event.message,
             category = CATEGORY_SMS,
         )
     }
 
     suspend fun onIncomingCallEvent(event: IncomingCallEvent) {
+        val displayTitle = formatContactDisplay(event.number, contactNameResolver.resolveDisplayName(event.number))
         send(
             eventId = event.eventId,
-            title = event.number,
+            title = displayTitle,
             content = "来电",
             category = CATEGORY_CALL,
         )
