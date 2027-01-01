@@ -7,6 +7,9 @@ import android.os.IBinder
 import android.telephony.TelephonyManager
 import android.util.Log
 import dagger.hilt.android.AndroidEntryPoint
+import io.sakurasou.renkei.consumer.EventDatabaseListener
+import io.sakurasou.renkei.module.dao.IncomingCallEventDAO
+import io.sakurasou.renkei.module.entity.BaseEvent
 import io.sakurasou.renkei.data.SettingsRepository
 import io.sakurasou.renkei.module.IoDispatcher
 import io.sakurasou.renkei.settings.AppSettings
@@ -17,6 +20,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -45,6 +49,14 @@ class CallBridgeService : Service() {
     @IoDispatcher
     lateinit var ioDispatcher: CoroutineDispatcher
 
+    @Inject
+    lateinit var callEvents: IncomingCallEventDAO
+
+    @Inject
+    lateinit var eventListener: EventDatabaseListener
+
+    // Exactly one session per Service lifetime. Never reuse listeners after shutdown.
+    private val gate = CallAudioGate()
     private lateinit var serviceScope: CoroutineScope
     private lateinit var callStateMonitor: CallStateMonitor
     private val audioStarted = AtomicBoolean(false)
@@ -83,19 +95,47 @@ class CallBridgeService : Service() {
     ): Int {
         when (intent?.action) {
             ACTION_STOP ->
-                serviceScope.launch { shutdownSession(endCellularCall = !isTestSession, reason = "local_stopped") }
+                if (gate.started) {
+                    serviceScope.launch { shutdownSession(endCellularCall = !isTestSession, reason = "local_stopped") }
+                } else {
+                    stopSelf()
+                }
             ACTION_START_INCOMING, ACTION_START_TEST -> {
                 val caller = intent.getStringExtra(EXTRA_CALLER_NUMBER).orEmpty().ifBlank { "未知号码" }
-                startBridgeSession(caller, testMode = intent.action == ACTION_START_TEST)
+                val eventId = intent.getLongExtra(EXTRA_EVENT_ID, 0)
+                if (!gate.begin()) {
+                    serviceScope.launch { finishBridge(eventId, false) }
+                    return START_NOT_STICKY
+                }
+                try {
+                    startBridgeSession(caller, intent.action == ACTION_START_TEST, eventId)
+                } catch (error: RuntimeException) {
+                    Log.e(TAG, "Unable to start foreground bridge", error)
+                    serviceScope.launch {
+                        try {
+                            finishBridge(eventId, false)
+                        } finally {
+                            stopSelf()
+                        }
+                    }
+                }
             }
             else -> stopSelf()
         }
         return START_NOT_STICKY
     }
 
+    private suspend fun finishBridge(id: Long, delivered: Boolean) {
+        if (id == 0L) return
+        val status = if (delivered) BaseEvent.Status.SENT else BaseEvent.Status.WAITING
+        if (callEvents.finishBridge(id, status) > 0 && !delivered) eventListener.notifyNewEvent()
+    }
+
     override fun onDestroy() {
+        stopping.set(true)
+        gate.close()
         callStateMonitor.stop()
-        audioBridge.stop()
+        synchronized(this) { audioBridge.stop() }
         transport?.close("destroyed")
         transport = null
         serviceScope.cancel()
@@ -108,8 +148,8 @@ class CallBridgeService : Service() {
     private fun startBridgeSession(
         callerNumber: String,
         testMode: Boolean,
+        eventId: Long,
     ) {
-        stopping.set(false)
         audioStarted.set(false)
         isTestSession = testMode
         sawCellularActivity = false
@@ -138,18 +178,27 @@ class CallBridgeService : Service() {
                         capabilityInspector.inspect().resolveEffectiveMode(settings.callAudioMode)
                     }
                 val created = signalingClient.createSession(settings, callerNumber, mode)
+                finishBridge(eventId, created.notifiedSubscribers > 0)
+                if (stopping.get()) {
+                    signalingClient.notifySessionEnded(settings, created.sessionId, "cancelled")
+                    return@launch
+                }
                 currentSessionId = created.sessionId
                 preferredCodec = WireAudioCodec.fromWireName(created.codec)
                 _snapshot.update { it.toRinging(created, mode) }
-                transport =
+                val opened =
                     signalingClient.openTransport(
                         settings = settings,
                         sessionId = created.sessionId,
                         quicUrl = created.quicUrl,
                         listener = createTransportListener(settings),
                     )
+                if (stopping.get()) opened.close("cancelled") else transport = opened
             }.onFailure { error ->
                 if (error is CancellationException) throw error
+                runCatching { finishBridge(eventId, false) }
+                    .onFailure { Log.w(TAG, "Unable to queue fallback call alert", it) }
+                if (stopping.get()) return@launch
                 Log.e(TAG, "Unable to start call bridge session", error)
                 _snapshot.value =
                     CallBridgeSnapshot(
@@ -158,22 +207,31 @@ class CallBridgeService : Service() {
                         statusMessage = error.message ?: "创建语音转发会话失败",
                         isTestSession = testMode,
                     )
-                stopSelf()
+                shutdownSession(false, "startup_failed")
             }
         }
     }
 
     private fun onCellularStateChanged(state: Int) {
+        if (stopping.get()) return
+        gate.offHook = state == TelephonyManager.CALL_STATE_OFFHOOK
         when (state) {
-            TelephonyManager.CALL_STATE_RINGING -> sawCellularActivity = true
+            TelephonyManager.CALL_STATE_RINGING -> {
+                sawCellularActivity = true
+                if (audioStarted.get()) serviceScope.launch { shutdownSession(false, "other_call") }
+            }
             TelephonyManager.CALL_STATE_OFFHOOK -> {
                 sawCellularActivity = true
-                if (_snapshot.value.webPeerConnected) {
-                    startAudioBridgeIfNeeded()
+                if (!gate.acceptRequested) {
+                    gate.close()
+                    serviceScope.launch { shutdownSession(false, "answered_locally") }
+                } else {
+                    serviceScope.launch { startAudioBridgeIfNeeded() }
                 }
             }
             TelephonyManager.CALL_STATE_IDLE -> {
                 if (sawCellularActivity) {
+                    gate.close()
                     serviceScope.launch { shutdownSession(endCellularCall = false, reason = "cellular_idle") }
                 }
             }
@@ -183,6 +241,7 @@ class CallBridgeService : Service() {
     private fun createTransportListener(settings: AppSettings): CallTransportListener =
         object : CallTransportListener {
             override fun onOpen(transport: CallTransport) {
+                if (stopping.get()) return transport.close("cancelled")
                 this@CallBridgeService.transport = transport
                 val mode = _snapshot.value.activeAudioMode ?: settings.callAudioMode
                 _snapshot.update { it.copy(transportName = transport.transportName) }
@@ -199,10 +258,11 @@ class CallBridgeService : Service() {
             }
 
             override fun onControlMessage(message: CallControlMessage) {
-                handleIncomingControl(message)
+                if (!stopping.get()) handleIncomingControl(message)
             }
 
             override fun onAudioPacket(packet: ByteArray) {
+                if (!audioStarted.get() || stopping.get() || !gate.canStart(isTestSession)) return
                 audioBridge.enqueueTxPacket(packet)
                 _snapshot.update { current -> current.copy(txFrames = current.txFrames + 1) }
             }
@@ -231,31 +291,45 @@ class CallBridgeService : Service() {
         when (message.type) {
             "peer" -> {
                 val connected = message.connected == true
+                gate.connected = connected
+                if (!connected && gate.acceptRequested) {
+                    gate.close()
+                    serviceScope.launch { shutdownSession(false, "web_disconnected") }
+                }
                 _snapshot.update { current ->
                     current.copy(
                         webPeerConnected = connected,
                         statusMessage = if (connected) "网页端已连入会话" else current.statusMessage,
                     )
                 }
+                if (connected) serviceScope.launch { startAudioBridgeIfNeeded() }
             }
             "accept" ->
                 serviceScope.launch {
+                    if (!gate.requestAccept() || stopping.get()) return@launch
                     message.codec?.let { preferredCodec = WireAudioCodec.fromWireName(it) }
-                    if (!isTestSession && !callControlExecutor.acceptCall()) {
+                    val accepted = isTestSession ||
+                        (sawCellularActivity && !gate.offHook && runCatching { callControlExecutor.acceptCall() }.getOrDefault(false))
+                    if (!accepted) {
                         sendControl(
                             CallControlMessage(
                                 type = "error",
                                 message = "接听电话失败，请授予接听电话权限或 Root 权限",
                             ),
                         )
+                        shutdownSession(false, "accept_failed")
+                        return@launch
                     }
+                    gate.accepted = true
                     startAudioBridgeIfNeeded()
+                    delay(15_000L)
+                    if (!audioStarted.get()) shutdownSession(false, "accept_timeout")
                 }
             "reject", "hangup" ->
                 serviceScope.launch {
                     shutdownSession(endCellularCall = !isTestSession, reason = "remote_${message.type}")
                 }
-            "dtmf" -> message.digit?.firstOrNull()?.let(audioBridge::injectDtmf)
+            "dtmf" -> if (audioStarted.get()) message.digit?.firstOrNull()?.let(audioBridge::injectDtmf)
             "ended" ->
                 serviceScope.launch {
                     shutdownSession(endCellularCall = false, reason = message.reason ?: "remote_ended")
@@ -263,7 +337,9 @@ class CallBridgeService : Service() {
         }
     }
 
+    @Synchronized
     private fun startAudioBridgeIfNeeded() {
+        if (stopping.get() || !gate.canStart(isTestSession)) return
         if (!audioStarted.compareAndSet(false, true)) return
         val preferredMode = currentSettings?.callAudioMode ?: CallAudioMode.AUTO
         runCatching {
@@ -273,6 +349,7 @@ class CallBridgeService : Service() {
                     isCellularCall = !isTestSession,
                     preferredCodec = preferredCodec,
                 ) { audioPacket ->
+                    if (stopping.get() || !gate.canStart(isTestSession)) return@start
                     val activeTransport = transport ?: return@start
                     if (activeTransport.sendAudio(audioPacket)) {
                         _snapshot.update { current -> current.copy(rxFrames = current.rxFrames + 1) }
@@ -302,6 +379,7 @@ class CallBridgeService : Service() {
             val msg = error.message ?: "音频桥接启动失败"
             sendControl(CallControlMessage(type = "error", message = msg))
             _snapshot.update { current -> current.copy(phase = CallBridgePhase.ERROR, statusMessage = msg) }
+            serviceScope.launch { shutdownSession(false, "audio_failed") }
         }
     }
 
@@ -310,8 +388,9 @@ class CallBridgeService : Service() {
         reason: String,
     ) {
         if (!stopping.compareAndSet(false, true)) return
+        gate.close()
         callStateMonitor.stop()
-        audioBridge.stop()
+        synchronized(this) { audioBridge.stop() }
         if (endCellularCall) {
             runCatching { callControlExecutor.endCall() }
                 .onFailure { Log.w(TAG, "Failed to end cellular call", it) }
@@ -343,6 +422,7 @@ class CallBridgeService : Service() {
         private const val ACTION_START_INCOMING = "io.sakurasou.renkei.START_CALL_BRIDGE"
         private const val ACTION_START_TEST = "io.sakurasou.renkei.START_TEST_CALL_BRIDGE"
         private const val ACTION_STOP = "io.sakurasou.renkei.STOP_CALL_BRIDGE"
+        private const val EXTRA_EVENT_ID = "incoming_event_id"
         private const val EXTRA_CALLER_NUMBER = "caller_number"
 
         private val _snapshot = MutableStateFlow(CallBridgeSnapshot())
@@ -351,13 +431,15 @@ class CallBridgeService : Service() {
         fun startForIncomingCall(
             context: Context,
             callerNumber: String,
-        ) {
+            eventId: Long,
+        ): Boolean {
             val intent =
                 Intent(context, CallBridgeService::class.java)
                     .setAction(ACTION_START_INCOMING)
                     .putExtra(EXTRA_CALLER_NUMBER, callerNumber)
-            runCatching { context.startForegroundService(intent) }
-                .onFailure { Log.e(TAG, "Unable to start CallBridgeService for incoming call", it) }
+                    .putExtra(EXTRA_EVENT_ID, eventId)
+            return runCatching { context.startForegroundService(intent) }
+                .onFailure { Log.e(TAG, "Unable to start CallBridgeService for incoming call", it) }.isSuccess
         }
 
         fun startTestSession(context: Context) {

@@ -1,11 +1,18 @@
 package io.sakurasou.renkei.notification
 
 import io.sakurasou.renkei.config.BarkConfig
+import io.sakurasou.renkei.db.DatabaseSingleton
+import io.sakurasou.renkei.model.dao.message.Delivery
+import io.sakurasou.renkei.model.dao.message.MessageDAO
+import io.sakurasou.renkei.model.dao.message.NotificationOutbox
+import io.sakurasou.renkei.model.dao.message.Outcome
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withTimeoutOrNull
 import io.sakurasou.renkei.controller.request.MessageCategory
 import io.sakurasou.renkei.model.dao.message.MessageAccessTokenDAO
 import io.sakurasou.renkei.model.dao.notification.NotificationTargetDAO
 import io.sakurasou.renkei.model.dao.relation.SubcribeRelationDAO
-import io.sakurasou.renkei.model.entity.device.DevicePlatform
 import io.sakurasou.renkei.model.entity.notification.NotificationProvider
 import io.sakurasou.renkei.notification.bark.BarkNotifier
 import io.sakurasou.renkei.notification.bark.BarkNotification
@@ -14,16 +21,13 @@ import io.sakurasou.renkei.util.logReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.supervisorScope
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.slf4j.LoggerFactory
-import kotlin.time.Duration.Companion.milliseconds
 
 class MessageNotification(
     private val subscribeRelationDAO: SubcribeRelationDAO,
@@ -35,51 +39,43 @@ class MessageNotification(
     private val logger = LoggerFactory.getLogger(MessageNotification::class.java)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    fun notify(
-        messageFromDeviceID: String,
-        messageID: Long,
-        title: String,
-        content: String,
-        category: MessageCategory? = null,
-    ): Job =
-        scope.launch {
-            runCatching { notifySubscribers(messageFromDeviceID, messageID, title, content, category) }
-                .onFailure { error ->
-                    if (error is CancellationException) throw error
-                    logger.error("Failed to dispatch notification for message {}", messageID, error)
-                }
-        }
+    private val wakeups = Channel<Unit>(Channel.CONFLATED)
 
-    private suspend fun notifySubscribers(
-        messageFromDeviceID: String,
-        messageID: Long,
-        title: String,
-        content: String,
-        category: MessageCategory?,
-    ) = supervisorScope {
-        val subscribers =
-            subscribeRelationDAO
-                .getSubcribers(messageFromDeviceID)
-                .filter { (_, platform) -> platform == DevicePlatform.IOS }
-        logger.info(
-            "Dispatching Bark notification: messageId={}, publisherRef={}, subscriberCount={}",
-            messageID,
-            logReference(messageFromDeviceID),
-            subscribers.size,
-        )
-        subscribers.forEach { (subscriberDeviceID, _) ->
-            launch {
-                runCatching { notifyBarkTarget(subscriberDeviceID, messageID, title, content, category) }
-                    .onFailure { error ->
-                        if (error is CancellationException) throw error
-                        logger.error(
-                            "Failed to notify Bark target: subscriberRef={}, messageId={}",
-                            logReference(subscriberDeviceID),
-                            messageID,
-                            error,
-                        )
+    fun wake() {
+        wakeups.trySend(Unit)
+    }
+
+    fun start(messages: MessageDAO) {
+        scope.launch {
+            while (isActive) {
+                try {
+                    val job = DatabaseSingleton.dbQuery { NotificationOutbox.claim(System.currentTimeMillis()) }
+                    if (job == null) {
+                        withTimeoutOrNull(5_000L) { wakeups.receive() }
+                        continue
                     }
+                    val outcome = deliver(job, messages)
+                    DatabaseSingleton.dbQuery { NotificationOutbox.finish(job, outcome, System.currentTimeMillis()) }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    logger.error("Notification outbox unavailable", error)
+                    delay(5_000L)
+                }
             }
+        }
+    }
+
+    internal suspend fun deliver(job: Delivery, messages: MessageDAO): Outcome {
+        return try {
+            val message = messages.getMessageById(job.messageId) ?: return Outcome.SKIPPED
+            if (!subscribeRelationDAO.isSubscribed(message.deviceUniqueID, job.subscriber)) return Outcome.SKIPPED
+            notifyBarkTarget(job.subscriber, job.messageId, message.title, message.content, job.category)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            logger.warn("Delivery failed for message {}", job.messageId, error)
+            Outcome.RETRY
         }
     }
 
@@ -89,55 +85,20 @@ class MessageNotification(
         title: String,
         content: String,
         category: MessageCategory?,
-    ) {
+    ): Outcome {
         val deviceKey =
             notificationTargetDAO.getTarget(subscriberDeviceID, NotificationProvider.BARK)
                 ?: run {
                     logger.warn("No Bark target registered: subscriberRef={}", logReference(subscriberDeviceID))
-                    return
+                    return Outcome.SKIPPED
                 }
 
         val notification = buildNotification(subscriberDeviceID, messageID, title, content, category)
 
-        var attempt = 1
-        while (true) {
-            val result =
-                runCatching { barkNotifier.notifyNewMessage(deviceKey, messageID, notification) }
-                    .getOrElse { error ->
-                        if (error is CancellationException) throw error
-                        if (attempt >= MAX_ATTEMPTS) throw error
-                        logger.warn(
-                            "Bark transport failed: subscriberRef={}, messageId={}, attempt={}",
-                            logReference(subscriberDeviceID),
-                            messageID,
-                            attempt,
-                            error,
-                        )
-                        delay(retryDelayMillis(attempt++).milliseconds)
-                        continue
-                    }
-
-            if (result is BarkPushResult.Rejected && result.isRetryable && attempt < MAX_ATTEMPTS) {
-                logger.warn(
-                    "Bark temporarily rejected message: messageId={}, subscriberRef={}, httpStatus={}, code={}, attempt={}",
-                    messageID,
-                    logReference(subscriberDeviceID),
-                    result.httpStatus,
-                    result.code,
-                    attempt,
-                )
-                delay(retryDelayMillis(attempt++).milliseconds)
-                continue
-            }
-
-            if (result == BarkPushResult.Disabled) {
-                logger.debug(
-                    "Bark is disabled; skipped message: messageId={}, subscriberRef={}",
-                    messageID,
-                    logReference(subscriberDeviceID),
-                )
-            }
-            return
+        return when (val result = barkNotifier.notifyNewMessage(deviceKey, messageID, notification)) {
+            is BarkPushResult.Accepted -> Outcome.SENT
+            is BarkPushResult.Rejected -> if (result.isRetryable) Outcome.RETRY else Outcome.FAILED
+            BarkPushResult.Disabled -> Outcome.SKIPPED
         }
     }
 
@@ -228,12 +189,8 @@ class MessageNotification(
         scope.cancel()
     }
 
-    private fun retryDelayMillis(attempt: Int): Long = BASE_RETRY_DELAY_MILLIS shl (attempt - 1)
-
     private companion object {
         const val MAX_INLINE_CONTENT_BYTES = 2 * 1024
         const val LONG_MESSAGE_PREVIEW_BYTES = 180
-        const val MAX_ATTEMPTS = 3
-        const val BASE_RETRY_DELAY_MILLIS = 250L
     }
 }

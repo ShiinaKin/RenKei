@@ -11,6 +11,25 @@ import org.junit.Test
 
 class KsuKeepAliveManagerTest {
     @Test
+    fun disabledStateRejectsDelayedReapply() = runBlocking {
+        val shell = FakeRootShell(emptyList())
+        val prefs = FakeKeepAlivePreferenceStore(initialEnabled = false)
+        val manager = KsuKeepAliveManager(shell, FakeKeepAliveEnvironment(true), prefs, Dispatchers.Unconfined)
+        assertFalse(manager.reapply().success)
+        manager.ensureActiveIfEnabled()
+        assertTrue(shell.executedScripts.isEmpty())
+    }
+
+    @Test
+    fun residualWatchdogIsNotReportedAsClean() = runBlocking {
+        val shell = FakeRootShell(listOf(RootCommandResult(0, "", ""), healthyDiagnosticsResult()))
+        val prefs = FakeKeepAlivePreferenceStore(initialEnabled = true)
+        val manager = KsuKeepAliveManager(shell, FakeKeepAliveEnvironment(true), prefs, Dispatchers.Unconfined)
+        assertFalse(manager.disable().success)
+        assertFalse(prefs.enabledFlow.value)
+    }
+
+    @Test
     fun enableSucceedsWhenNotificationsAndRootGranted() =
         runBlocking {
             val shell = FakeRootShell(

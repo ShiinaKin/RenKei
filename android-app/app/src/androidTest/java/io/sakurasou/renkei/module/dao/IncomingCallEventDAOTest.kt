@@ -38,6 +38,20 @@ class IncomingCallEventDAOTest {
     }
 
     @Test
+    fun abandonedBridgeFallsBackOnce() = runBlocking {
+        val call = IncomingCallEvent(number = "10086", status = BaseEvent.Status.BRIDGING, nextRetryAt = 200)
+        val id = dao.save(call)
+        dao.recoverExpiredBridges(199)
+        assertTrue(dao.findPending(199).isEmpty())
+        dao.recoverExpiredBridges(200)
+        assertEquals(0, dao.finishBridge(id, BaseEvent.Status.SENT))
+        assertEquals(call.eventId, dao.findPending(200).single().eventId)
+        dao.recordFailure(id, BaseEvent.Status.FAILED, 500, "offline")
+        assertTrue(dao.findPending(499).isEmpty())
+        assertEquals(1, dao.findPending(500).single().retryCount)
+    }
+
+    @Test
     fun pendingAndLatestQueriesReflectStatus() =
         runBlocking {
             val id = dao.save(IncomingCallEvent(number = "10086", createdTime = 100))

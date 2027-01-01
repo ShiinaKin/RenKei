@@ -130,37 +130,46 @@ constructor(
 
     suspend fun reapply(): KeepAliveOperationResult =
         operationMutex.withLock {
+            if (!preferenceStore.rootKeepAliveEnabled.first()) {
+                return KeepAliveOperationResult(false, "保活已关闭，已取消操作", diagnostics.value)
+            }
             runBusy {
                 enableInternal(reapplying = true)
             }
         }
 
     suspend fun disable(): KeepAliveOperationResult =
+        operationMutex.withLock { disableLocked() }
+
+    suspend fun disableIfEnabled(): KeepAliveOperationResult? =
         operationMutex.withLock {
-            runBusy {
-                preferenceStore.setRootKeepAliveEnabled(false)
-                val result = rootShell.execute(KsuKeepAliveScripts.buildDisableKeepAliveScript())
-                val latest = inspectDiagnosticsInternal()
-                if (result.isSuccess) {
-                    KeepAliveOperationResult(
-                        success = true,
-                        message = "已关闭 KSU Root 保活并移除守护脚本",
-                        diagnostics = latest,
-                    )
-                } else {
-                    KeepAliveOperationResult(
-                        success = false,
-                        message = "已关闭保活开关，但清理 Root 守护脚本失败：${result.stderr.ifBlank { "未获取 Root 权限" }}",
-                        diagnostics = latest,
-                    )
-                }
+            if (!preferenceStore.rootKeepAliveEnabled.first()) return@withLock null
+            disableLocked()
+        }
+
+    private suspend fun disableLocked(): KeepAliveOperationResult =
+        runBusy {
+            preferenceStore.setRootKeepAliveEnabled(false)
+            val result = rootShell.execute(KsuKeepAliveScripts.buildDisableKeepAliveScript())
+            val latest = inspectDiagnosticsInternal()
+            if (result.isSuccess && latest.rootAccess.isGranted && !latest.scriptInstalled && !latest.watchdogRunning) {
+                KeepAliveOperationResult(
+                    success = true,
+                    message = "已关闭 KSU Root 保活并移除守护脚本",
+                    diagnostics = latest,
+                )
+            } else {
+                KeepAliveOperationResult(
+                    success = false,
+                    message = "保活开关已关闭，未能确认守护脚本已清理，请刷新诊断并重试。",
+                    diagnostics = latest,
+                )
             }
         }
 
     suspend fun ensureActiveIfEnabled() {
-        val enabled = runCatching { preferenceStore.rootKeepAliveEnabled.first() }.getOrDefault(false)
-        if (!enabled) return
         operationMutex.withLock {
+            if (!preferenceStore.rootKeepAliveEnabled.first()) return
             runBusy {
                 val current = inspectDiagnosticsInternal()
                 if (current.needsReapply()) {
@@ -172,9 +181,7 @@ constructor(
 
     fun disableAsyncOnDaemonStopped() {
         scope.launch {
-            val enabled = runCatching { preferenceStore.rootKeepAliveEnabled.first() }.getOrDefault(false)
-            if (!enabled) return@launch
-            runCatching { disable() }
+            runCatching { disableIfEnabled() }
                 .onFailure { error -> Log.e(TAG, "Failed to disable Root keep-alive on daemon stop", error) }
         }
     }
@@ -216,6 +223,9 @@ constructor(
                 )
                 delay(WATCHDOG_SETTLE_DELAY_MILLIS)
                 latest = inspectDiagnosticsInternal()
+            }
+            if (!latest.daemonServiceRunning || !latest.watchdogRunning || !latest.scriptInstalled || !latest.rootAccess.isGranted) {
+                return KeepAliveOperationResult(false, "已保存设置，但未确认守护正常运行，请检查诊断状态。", latest)
             }
             val actionText =
                 if (reapplying) {

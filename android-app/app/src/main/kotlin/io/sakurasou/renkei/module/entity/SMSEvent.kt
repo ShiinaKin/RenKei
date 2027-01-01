@@ -31,4 +31,12 @@ data class SMSEvent(
     override val createdTime: Long = getUTCTimestamp(),
     @ColumnInfo(name = "updated_time")
     override val updatedTime: Long? = null,
+    @ColumnInfo(name = "event_id", defaultValue = "''")
+    override val eventId: String = java.util.UUID.randomUUID().toString(),
+    @ColumnInfo(name = "retry_count", defaultValue = "0")
+    override val retryCount: Int = 0,
+    @ColumnInfo(name = "next_retry_at", defaultValue = "0")
+    override val nextRetryAt: Long = 0,
+    @ColumnInfo(name = "last_error")
+    override val lastError: String? = null,
 ) : BaseEvent

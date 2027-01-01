@@ -1,6 +1,10 @@
 package io.sakurasou.renkei.notification
 
 import io.sakurasou.renkei.config.BarkConfig
+import io.sakurasou.renkei.model.dao.message.Delivery
+import io.sakurasou.renkei.model.dao.message.MessageDAO
+import io.sakurasou.renkei.model.dao.message.Outcome
+import io.sakurasou.renkei.model.entity.message.Message
 import io.sakurasou.renkei.controller.request.MessageCategory
 import io.sakurasou.renkei.model.dao.message.MessageAccessTokenDAO
 import io.sakurasou.renkei.model.dao.message.RedeemedMessage
@@ -18,6 +22,31 @@ import kotlin.test.assertEquals
 import kotlinx.coroutines.runBlocking
 
 class MessageNotificationTest {
+    private suspend fun MessageNotification.dispatch(
+        publisher: String,
+        id: Long,
+        title: String,
+        body: String,
+        category: MessageCategory? = null,
+    ): Outcome {
+        val messages = object : MessageDAO {
+            override suspend fun getMessageById(id: Long) = Message(id, publisher, title, body, body, 0)
+            override suspend fun saveMessage(message: Message, eventId: String?, category: MessageCategory?): Long =
+                error("Not used")
+        }
+        return deliver(Delivery(1, id, "iphone", category, 1), messages)
+    }
+
+    @Test
+    fun `revoked subscription skips previously queued delivery`() = runBlocking {
+        val bark = FakeBarkNotifier(mutableListOf())
+        val targets = FakeNotificationTargets(mutableMapOf("iphone" to "barkKey123"))
+        val notification = MessageNotification(FakeRelations(emptyList()), targets, bark)
+        assertEquals(Outcome.SKIPPED, notification.dispatch("publisher", 42, "title", "body"))
+        assertEquals(0, bark.requests.size)
+        notification.close()
+    }
+
     @Test
     fun `dispatches Bark pushes only to subscribed iOS devices`() =
         runBlocking {
@@ -32,7 +61,7 @@ class MessageNotificationTest {
             val bark = FakeBarkNotifier(mutableListOf(BarkPushResult.Accepted(100)))
             val notification = MessageNotification(relations, targets, bark)
 
-            notification.notify("publisher", 42, "10086", "message preview").join()
+            notification.dispatch("publisher", 42, "10086", "message preview")
 
             assertEquals(
                 listOf(BarkRequest("barkKey123", 42, BarkNotification("message preview", title = "10086"))),
@@ -55,7 +84,8 @@ class MessageNotificationTest {
                 )
             val notification = MessageNotification(relations, targets, bark)
 
-            notification.notify("publisher", 42, "10086", "message preview").join()
+            assertEquals(Outcome.RETRY, notification.dispatch("publisher", 42, "10086", "message preview"))
+            assertEquals(Outcome.SENT, notification.dispatch("publisher", 42, "10086", "message preview"))
 
             assertEquals(2, bark.requests.size)
             notification.close()
@@ -69,7 +99,7 @@ class MessageNotificationTest {
             val bark = FakeBarkNotifier(mutableListOf())
             val notification = MessageNotification(relations, targets, bark)
 
-            notification.notify("publisher", 42, "10086", "message preview").join()
+            notification.dispatch("publisher", 42, "10086", "message preview")
 
             assertEquals(emptyList(), bark.requests)
             notification.close()
@@ -94,7 +124,7 @@ class MessageNotificationTest {
                 )
             val notification = MessageNotification(relations, targets, bark, tokens, config)
 
-            notification.notify("publisher", 42, "10086", "中".repeat(700)).join()
+            notification.dispatch("publisher", 42, "10086", "中".repeat(700))
 
             assertEquals(42, tokens.messageID)
             assertEquals("iphone", tokens.subscriberDeviceID)
@@ -134,9 +164,9 @@ class MessageNotificationTest {
                 )
             val notification = MessageNotification(relations, targets, bark, barkConfig = config)
 
-            notification.notify("publisher", 97, "10086", "验证码 123456", MessageCategory.SMS).join()
-            notification.notify("publisher", 98, "+86 13800138000", "来电", MessageCategory.CALL).join()
-            notification.notify("publisher", 99, "RenKei 模拟通知", "测试", MessageCategory.TEST).join()
+            notification.dispatch("publisher", 97, "10086", "验证码 123456", MessageCategory.SMS)
+            notification.dispatch("publisher", 98, "+86 13800138000", "来电", MessageCategory.CALL)
+            notification.dispatch("publisher", 99, "RenKei 模拟通知", "测试", MessageCategory.TEST)
 
             val byId = bark.requests.associateBy { it.messageID }
             assertEquals("RenKei 短信", byId.getValue(97).message.group)

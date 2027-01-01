@@ -68,6 +68,11 @@ private fun Route.sendMessage(
                         call.respond(HttpStatusCode.BadRequest, "Invalid message payload")
                         return@post
                     }
+            val eventId = messageRequest.eventId
+            if (eventId != null && (eventId.isBlank() || eventId.length > 64)) {
+                call.respond(HttpStatusCode.BadRequest, "Invalid event ID")
+                return@post
+            }
             val deviceUniqueID = call.getDeviceUniqueID()
             val title = messageRequest.title
             val content = messageRequest.content
@@ -82,15 +87,10 @@ private fun Route.sendMessage(
                             content = content,
                             timestamp = System.currentTimeMillis(),
                         ),
-                    ).also {
-                        messageNotification.notify(
-                            messageFromDeviceID = deviceUniqueID,
-                            messageID = it,
-                            title = title,
-                            content = content,
-                            category = messageRequest.category,
-                        )
-                    }
+                        eventId,
+                        messageRequest.category,
+                    )
+            messageNotification.wake()
             logger.info(
                 "Stored message and scheduled notifications: messageId={}, publisherRef={}, contentBytes={}",
                 messageID,

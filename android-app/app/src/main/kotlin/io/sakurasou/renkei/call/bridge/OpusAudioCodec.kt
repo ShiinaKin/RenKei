@@ -47,7 +47,7 @@ class OpusFrameEncoder(
     bitrateBps: Int = OpusHeadBuilder.OPUS_BITRATE_BPS,
 ) {
     private val codec: MediaCodec =
-        MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS).apply {
+        MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS).initializeOrRelease {
             val format =
                 MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_OPUS, sampleRate, 1).apply {
                     setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
@@ -96,8 +96,11 @@ class OpusFrameEncoder(
 
     fun release() {
         runCatching {
-            codec.stop()
-            codec.release()
+            try {
+                codec.stop()
+            } finally {
+                codec.release()
+            }
         }.onFailure { Log.w(TAG, "Error releasing OpusFrameEncoder", it) }
     }
 
@@ -114,7 +117,7 @@ class OpusFrameEncoder(
  */
 class OpusFrameDecoder {
     private val codec: MediaCodec =
-        MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS).apply {
+        MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS).initializeOrRelease {
             val format =
                 MediaFormat.createAudioFormat(
                     MediaFormat.MIMETYPE_AUDIO_OPUS,
@@ -170,8 +173,11 @@ class OpusFrameDecoder {
 
     fun release() {
         runCatching {
-            codec.stop()
-            codec.release()
+            try {
+                codec.stop()
+            } finally {
+                codec.release()
+            }
         }.onFailure { Log.w(TAG, "Error releasing OpusFrameDecoder", it) }
     }
 
@@ -181,3 +187,11 @@ class OpusFrameDecoder {
         const val CODEC_TIMEOUT_US = 10_000L
     }
 }
+
+private inline fun MediaCodec.initializeOrRelease(initialize: MediaCodec.() -> Unit): MediaCodec =
+    try {
+        apply(initialize)
+    } catch (error: Throwable) {
+        runCatching { release() }.onFailure { error.addSuppressed(it) }
+        throw error
+    }

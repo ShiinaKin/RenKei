@@ -60,6 +60,20 @@ constructor(
         onRxPacket: (ByteArray) -> Unit,
     ): StartedAudioBridge {
         stop()
+        return try {
+            initialize(preferredMode, isCellularCall, preferredCodec, onRxPacket)
+        } catch (error: Throwable) {
+            stop()
+            throw error
+        }
+    }
+
+    private fun initialize(
+        preferredMode: CallAudioMode,
+        isCellularCall: Boolean,
+        preferredCodec: WireAudioCodec,
+        onRxPacket: (ByteArray) -> Unit,
+    ): StartedAudioBridge {
         val capabilities = capabilityInspector.inspect()
         val desiredMode =
             if (isCellularCall) {
@@ -76,14 +90,13 @@ constructor(
             } else {
                 deviceFactory.createSpeakerphoneTrack(isCellularCall)
             }
-        val rxSetup = deviceFactory.createAudioRecord(capabilities, isCellularCall)
-        val actualCodec = initializeOpusCodecs(preferredCodec)
-
         audioTrack = txSetup.track
+        changedSpeakerRouting = txSetup.changedSpeakerRouting
+        val rxSetup = deviceFactory.createAudioRecord(capabilities, isCellularCall)
         audioRecord = rxSetup.record
         echoCanceler = rxSetup.echoCanceler
         noiseSuppressor = rxSetup.noiseSuppressor
-        changedSpeakerRouting = txSetup.changedSpeakerRouting
+        val actualCodec = initializeOpusCodecs(preferredCodec)
         activeMode = txSetup.actualMode
         rxSequence.set(0)
         txSequenceFilter.reset()
@@ -92,6 +105,7 @@ constructor(
 
         txSetup.track.play()
         rxSetup.record.startRecording()
+        check(rxSetup.record.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "音频采集未启动" }
         rxThread = startRxLoop(rxSetup.record, actualCodec, onRxPacket)
         txThread = startTxLoop(txSetup.track, txSetup.actualMode)
 
@@ -144,10 +158,8 @@ constructor(
     private fun initializeOpusCodecs(preferredCodec: WireAudioCodec): WireAudioCodec {
         if (preferredCodec != WireAudioCodec.OPUS) return WireAudioCodec.PCM16
         return runCatching {
-            val encoder = OpusFrameEncoder()
-            val decoder = OpusFrameDecoder()
-            opusEncoder = encoder
-            opusDecoder = decoder
+            opusEncoder = OpusFrameEncoder()
+            opusDecoder = OpusFrameDecoder()
             WireAudioCodec.OPUS
         }.onFailure { error ->
             Log.w(TAG, "MediaCodec Opus init failed, falling back to PCM16", error)
@@ -163,9 +175,9 @@ constructor(
         opusEncoder = null
         opusDecoder?.release()
         opusDecoder = null
-        echoCanceler?.release()
+        runCatching { echoCanceler?.release() }.onFailure { Log.w(TAG, "Error releasing audio effect", it) }
         echoCanceler = null
-        noiseSuppressor?.release()
+        runCatching { noiseSuppressor?.release() }.onFailure { Log.w(TAG, "Error releasing audio effect", it) }
         noiseSuppressor = null
 
         audioRecord?.let { record ->
@@ -173,8 +185,8 @@ constructor(
                 if (record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                     record.stop()
                 }
-                record.release()
-            }.onFailure { Log.w(TAG, "Error releasing AudioRecord", it) }
+            }.onFailure { Log.w(TAG, "Audio stop failed", it) }
+            runCatching { record.release() }.onFailure { Log.w(TAG, "Error releasing AudioRecord", it) }
         }
         audioRecord = null
 
@@ -183,8 +195,8 @@ constructor(
                 if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
                     track.stop()
                 }
-                track.release()
-            }.onFailure { Log.w(TAG, "Error releasing AudioTrack", it) }
+            }.onFailure { Log.w(TAG, "Audio stop failed", it) }
+            runCatching { track.release() }.onFailure { Log.w(TAG, "Error releasing AudioTrack", it) }
         }
         audioTrack = null
     }
@@ -355,7 +367,7 @@ private class CallAudioDeviceFactory(
         val routed =
             track != null &&
                 track.state == AudioTrack.STATE_INITIALIZED &&
-                track.setPreferredDevice(telephonyDevice)
+                runCatching { track.setPreferredDevice(telephonyDevice) }.getOrDefault(false)
         return if (routed) {
             TxTrackSetup(track = track, actualMode = CallAudioMode.TELEPHONY_DIRECT)
         } else {
@@ -365,15 +377,6 @@ private class CallAudioDeviceFactory(
     }
 
     fun createSpeakerphoneTrack(isCellularCall: Boolean): TxTrackSetup {
-        var changedSpeakerRouting = false
-        if (isCellularCall) {
-            capabilityInspector.findSpeakerOutputDevice()?.let { speaker ->
-                changedSpeakerRouting =
-                    runCatching { audioManager.setCommunicationDevice(speaker) }
-                        .onFailure { Log.w(BRIDGE_HELPER_TAG, "Unable to enable speakerphone routing", it) }
-                        .getOrDefault(false)
-            }
-        }
         val minBuffer =
             AudioTrack.getMinBufferSize(
                 PcmAudioUtils.TELEPHONY_TX_SAMPLE_RATE,
@@ -397,7 +400,19 @@ private class CallAudioDeviceFactory(
                 ).setTransferMode(AudioTrack.MODE_STREAM)
                 .setBufferSizeInBytes(bufferSize)
                 .build()
-        check(track.state == AudioTrack.STATE_INITIALIZED) { "无法初始化 AudioTrack 播放通道" }
+        if (track.state != AudioTrack.STATE_INITIALIZED) {
+            track.release()
+            error("无法初始化 AudioTrack 播放通道")
+        }
+        var changedSpeakerRouting = false
+        if (isCellularCall) {
+            runCatching { capabilityInspector.findSpeakerOutputDevice() }.getOrNull()?.let { speaker ->
+                changedSpeakerRouting =
+                    runCatching { audioManager.setCommunicationDevice(speaker) }
+                        .onFailure { Log.w(BRIDGE_HELPER_TAG, "Unable to enable speakerphone routing", it) }
+                        .getOrDefault(false)
+            }
+        }
         return TxTrackSetup(
             track = track,
             actualMode = CallAudioMode.SPEAKERPHONE,

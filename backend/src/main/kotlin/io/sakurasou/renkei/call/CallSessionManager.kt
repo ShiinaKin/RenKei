@@ -10,6 +10,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.encodeToString
@@ -39,12 +43,20 @@ class CallSessionManager(
             explicitNulls = false
         }
 
+    init {
+        scope.launch {
+            while (isActive) {
+                delay(1_000L)
+                purgeExpired()
+            }
+        }
+    }
+
     fun createSession(
         publisherDeviceId: String,
         callerNumber: String,
         audioMode: String,
     ): CreatedCallSession {
-        purgeExpired()
         val now = clock()
         val sessionId = randomToken(SESSION_ID_BYTES)
         val webToken = randomToken(TOKEN_BYTES)
@@ -74,16 +86,14 @@ class CallSessionManager(
     }
 
     suspend fun redeemWebToken(token: String): RedeemCallSessionResponse? {
-        purgeExpired()
         val tokenHash = sha256(token)
-        val now = clock()
         val matched =
             sessions.values.firstOrNull { record ->
                 MessageDigest.isEqual(record.webTokenHash, tokenHash)
             } ?: return null
 
         return matched.mutex.withLock {
-            if (matched.state == CallSessionState.ENDED || matched.expiresAtEpochMillis <= now) {
+            if (matched.state == CallSessionState.ENDED || matched.expiresAtEpochMillis <= clock()) {
                 null
             } else {
                 matched.toRedeemResponse(config)
@@ -160,6 +170,7 @@ class CallSessionManager(
             if (current?.socket === socket) {
                 current.stop()
                 record.webPeer = null
+                record.discardAbandonedAccept()
                 androidPeer = record.androidPeer
             }
         }
@@ -214,7 +225,7 @@ class CallSessionManager(
         var androidPeer: CallPeerTransport? = null
         val attached =
             record.mutex.withLock {
-                if (record.state == CallSessionState.ENDED || record.expiresAtEpochMillis <= clock()) {
+                if (record.state != CallSessionState.RINGING || record.expiresAtEpochMillis <= clock()) {
                     false
                 } else {
                     record.webPeer?.closeQuietly()
@@ -270,6 +281,7 @@ class CallSessionManager(
             if (record.webPeer === peer) {
                 peer.stop()
                 record.webPeer = null
+                record.discardAbandonedAccept()
                 androidPeer = record.androidPeer
             }
         }
@@ -287,7 +299,7 @@ class CallSessionManager(
         var endReason = "ended"
 
         record.mutex.withLock {
-            if (record.state == CallSessionState.ENDED) return
+            if (record.state == CallSessionState.ENDED || record.expiresAtEpochMillis <= clock()) return
             when (message?.type) {
                 "state" -> {
                     message.audioMode?.takeIf(String::isNotBlank)?.let { record.audioMode = it }
@@ -332,8 +344,9 @@ class CallSessionManager(
         var target: CallPeerTransport? = null
 
         record.mutex.withLock {
-            if (record.state == CallSessionState.ENDED) return
+            if (record.state == CallSessionState.ENDED || record.expiresAtEpochMillis <= clock()) return
             if (message?.type == "accept") {
+                if (record.state != CallSessionState.RINGING || record.webPeer == null) return
                 message.codec?.takeIf(String::isNotBlank)?.let { record.codec = it }
                 record.state = CallSessionState.CONNECTING
                 record.expiresAtEpochMillis = clock() + config.activeSessionTtl.toMillis()
@@ -352,7 +365,7 @@ class CallSessionManager(
         audioPacket: ByteArray,
     ) {
         val record = sessions[sessionId] ?: return
-        if (record.state == CallSessionState.ENDED) return
+        if (record.state == CallSessionState.ENDED || record.expiresAtEpochMillis <= clock()) return
         record.webPeer?.sendAudio(audioPacket)
     }
 
@@ -361,7 +374,7 @@ class CallSessionManager(
         audioPacket: ByteArray,
     ) {
         val record = sessions[sessionId] ?: return
-        if (record.state == CallSessionState.ENDED) return
+        if (record.state == CallSessionState.ENDED || record.expiresAtEpochMillis <= clock()) return
         record.androidPeer?.sendAudio(audioPacket)
     }
 
@@ -396,15 +409,26 @@ class CallSessionManager(
         scope.cancel()
     }
 
-    private fun purgeExpired() {
-        val now = clock()
-        sessions.entries.removeIf { (_, record) ->
-            val expired = record.state == CallSessionState.ENDED || record.expiresAtEpochMillis <= now
-            if (expired) {
-                record.androidPeer?.stop()
-                record.webPeer?.stop()
+    internal suspend fun purgeExpired() {
+        for ((id, record) in sessions) {
+            if (record.expiresAtEpochMillis > clock()) continue
+            val peers = record.mutex.withLock {
+                if (record.expiresAtEpochMillis > clock() || !sessions.remove(id, record)) return@withLock null
+                record.state = CallSessionState.ENDED
+                val attached = listOfNotNull(record.androidPeer, record.webPeer)
+                record.androidPeer = null
+                record.webPeer = null
+                attached
+            } ?: continue
+            for (peer in peers) {
+                scope.launch {
+                    try {
+                        withTimeoutOrNull(2_000L) { peer.closeQuietly("expired") }
+                    } finally {
+                        peer.stop()
+                    }
+                }
             }
-            expired
         }
     }
 
@@ -435,6 +459,7 @@ private class CallSessionRecord(
     val wsTokenHash: ByteArray,
     @Volatile var expiresAtEpochMillis: Long,
 ) {
+    val ringingDeadline = expiresAtEpochMillis
     val mutex = Mutex()
 
     @Volatile
@@ -451,6 +476,15 @@ private class CallSessionRecord(
 
     val pendingControlsForAndroid = ArrayDeque<String>()
     val pendingControlsForWeb = ArrayDeque<String>()
+
+    // A departed browser must not answer a call later when Android connects.
+    fun discardAbandonedAccept() {
+        if (androidPeer == null && state == CallSessionState.CONNECTING) {
+            pendingControlsForAndroid.clear()
+            state = CallSessionState.RINGING
+            expiresAtEpochMillis = ringingDeadline
+        }
+    }
 
     fun toRedeemResponse(config: CallForwardingConfig): RedeemCallSessionResponse =
         RedeemCallSessionResponse(

@@ -24,8 +24,11 @@ constructor(
     private val cryptoKeyRepository: CryptoKeyRepository,
     private val renkeiClient: RenkeiClient,
 ) {
+    suspend fun isRegistered(): Boolean = settingsRepository.settings.first().token.isNotBlank()
+
     suspend fun onSMSEvent(event: SMSEvent) {
         send(
+            eventId = event.eventId,
             title = event.number,
             content = event.message,
             category = CATEGORY_SMS,
@@ -34,6 +37,7 @@ constructor(
 
     suspend fun onIncomingCallEvent(event: IncomingCallEvent) {
         send(
+            eventId = event.eventId,
             title = event.number,
             content = "来电",
             category = CATEGORY_CALL,
@@ -52,10 +56,11 @@ constructor(
         title: String,
         content: String,
         category: String,
+        eventId: String? = null,
     ) {
         val settings = settingsRepository.settings.first()
-        require(settings.token.isNotBlank()) { "设备尚未注册" }
-        val payload = Json.encodeToString(ReportedMessage(title, content, category))
+        if (settings.token.isBlank()) throw RegistrationRequired()
+        val payload = Json.encodeToString(ReportedMessage(title, content, category, eventId))
         val cipherText = cryptoKeyRepository.encryptWithPrivateKey(payload)
         renkeiClient.sendMessage(settings, settings.token, cipherText)
     }
@@ -72,4 +77,7 @@ internal data class ReportedMessage(
     val title: String,
     val content: String,
     val category: String,
+    val eventId: String? = null,
 )
+
+internal class RegistrationRequired : IllegalStateException("设备尚未注册")

@@ -5,6 +5,8 @@ import io.sakurasou.renkei.module.IoDispatcher
 import io.sakurasou.renkei.module.dao.IncomingCallEventDAO
 import io.sakurasou.renkei.module.dao.SMSEventDAO
 import io.sakurasou.renkei.module.entity.BaseEvent
+import io.sakurasou.renkei.network.ServerRequestException
+import kotlinx.coroutines.CancellationException
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -43,45 +45,73 @@ constructor(
     private suspend fun listen() {
         while (currentCoroutineContext().isActive) {
             withTimeoutOrNull(POLL_INTERVAL_MILLIS) { trigger.receive() }
-            pollDatabases()
+            poll("queue") { pollDatabases() }
         }
     }
 
     private suspend fun pollDatabases() {
-        runCatching { consumeSmsEvents() }
-            .onFailure { error -> Log.e(TAG, "Failed to poll SMS events", error) }
-        runCatching { consumeIncomingCallEvents() }
-            .onFailure { error -> Log.e(TAG, "Failed to poll incoming call events", error) }
-    }
-
-    private suspend fun consumeSmsEvents() {
-        smsEventDAO.findPending().forEach { event ->
-            smsEventDAO.updateSMSEventStatus(event.id, BaseEvent.Status.SENDING)
-            runCatching { eventConsumer.onSMSEvent(event) }
-                .onSuccess {
-                    smsEventDAO.updateSMSEventStatus(event.id, BaseEvent.Status.SENT)
-                }.onFailure { error ->
-                    smsEventDAO.updateSMSEventStatus(event.id, BaseEvent.Status.FAILED)
-                    Log.e(TAG, "Failed to consume SMS event ${event.id}", error)
-                }
-        }
-    }
-
-    private suspend fun consumeIncomingCallEvents() {
-        incomingCallEventDAO.findPending().forEach { event ->
-            incomingCallEventDAO.updateStatus(event.id, BaseEvent.Status.SENDING)
-            runCatching { eventConsumer.onIncomingCallEvent(event) }
-                .onSuccess {
+        // Unregistered devices have no destination. Do not spend the delivery retry budget.
+        if (!eventConsumer.isRegistered()) return
+        poll("call") {
+            incomingCallEventDAO.recoverExpiredBridges()
+            incomingCallEventDAO.findPending().forEach { event ->
+                incomingCallEventDAO.updateStatus(event.id, BaseEvent.Status.SENDING)
+                val failure = attempt(event) { eventConsumer.onIncomingCallEvent(event) }
+                if (failure == null) {
                     incomingCallEventDAO.updateStatus(event.id, BaseEvent.Status.SENT)
-                }.onFailure { error ->
-                    incomingCallEventDAO.updateStatus(event.id, BaseEvent.Status.FAILED)
-                    Log.e(TAG, "Failed to consume incoming call event ${event.id}", error)
+                } else {
+                    incomingCallEventDAO.recordFailure(event.id, failure.status, failure.nextRetryAt, failure.error)
                 }
+            }
+        }
+        poll("sms") {
+            smsEventDAO.findPending().forEach { event ->
+                smsEventDAO.updateSMSEventStatus(event.id, BaseEvent.Status.SENDING)
+                val failure = attempt(event) { eventConsumer.onSMSEvent(event) }
+                if (failure == null) {
+                    smsEventDAO.updateSMSEventStatus(event.id, BaseEvent.Status.SENT)
+                } else {
+                    smsEventDAO.recordFailure(event.id, failure.status, failure.nextRetryAt, failure.error)
+                }
+            }
         }
     }
+
+    private suspend fun poll(kind: String, block: suspend () -> Unit) {
+        try {
+            block()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            Log.e(TAG, "Failed to poll $kind events", error)
+        }
+    }
+
+    private suspend fun attempt(event: BaseEvent, send: suspend () -> Unit): DeliveryFailure? =
+        try {
+            send()
+            null
+        } catch (error: Exception) {
+            deliveryFailure(event.retryCount, error, System.currentTimeMillis())
+        }
 
     private companion object {
         const val TAG = "EventDatabaseListener"
         const val POLL_INTERVAL_MILLIS = 30_000L
     }
+}
+
+internal data class DeliveryFailure(val status: BaseEvent.Status, val nextRetryAt: Long, val error: String)
+
+internal fun deliveryFailure(attempts: Int, error: Exception, now: Long): DeliveryFailure {
+    if (error is CancellationException) throw error
+    val code = (error as? ServerRequestException)?.statusCode
+    val permanent = attempts >= 11 ||
+        (code != null && code in 400..499 && code !in setOf(401, 403, 408, 425, 429))
+    val delay = (30_000L shl attempts.coerceIn(0, 7)).coerceAtMost(3_600_000L)
+    return DeliveryFailure(
+        if (permanent) BaseEvent.Status.PERMANENT_FAILURE else BaseEvent.Status.FAILED,
+        if (permanent) 0 else now + delay,
+        code?.let { "HTTP $it" } ?: error.javaClass.simpleName,
+    )
 }

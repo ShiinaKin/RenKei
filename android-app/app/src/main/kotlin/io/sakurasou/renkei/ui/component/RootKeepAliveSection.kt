@@ -53,6 +53,13 @@ fun RootKeepAliveSection(
                 color = state.statusBadgeColor(),
             )
             KeepAliveDiagnosticsSummary(diagnostics = state.diagnostics)
+            if (!state.enabled && (state.diagnostics.scriptInstalled || state.diagnostics.watchdogRunning)) {
+                TextButton(
+                    text = "重试清理",
+                    enabled = !state.isBusy,
+                    onClick = { onToggle(false) },
+                )
+            }
             state.message?.let { feedback ->
                 Text(
                     text = feedback,
@@ -131,7 +138,8 @@ private fun KeepAliveDiagnosticsSummary(diagnostics: KeepAliveDiagnostics) {
 private fun RootKeepAliveUiState.statusBadgeText(): String =
     when {
         isBusy -> "正在应用 Root 配置…"
-        enabled && diagnostics.watchdogRunning -> "守护脚本运行中"
+        !enabled && (diagnostics.scriptInstalled || diagnostics.watchdogRunning) -> "已请求关闭，清理尚未完成"
+        enabled && diagnostics.watchdogRunning && diagnostics.daemonServiceRunning -> "守护运行中"
         enabled && !diagnostics.rootAccess.isGranted -> "已开启，等待 Root 授权"
         enabled -> "已开启，等待守护拉起"
         diagnostics.rootAccess.state == RootAccessState.CHECKING -> "检测 Root 状态中…"
@@ -144,7 +152,8 @@ private fun RootKeepAliveUiState.statusBadgeColor() =
     when {
         isBusy || diagnostics.rootAccess.state == RootAccessState.CHECKING ->
             MiuixTheme.colorScheme.onSurfaceVariantSummary
-        enabled && diagnostics.watchdogRunning -> MiuixTheme.colorScheme.primary
+        !enabled && (diagnostics.scriptInstalled || diagnostics.watchdogRunning) -> MiuixTheme.colorScheme.error
+        enabled && diagnostics.watchdogRunning && diagnostics.daemonServiceRunning -> MiuixTheme.colorScheme.primary
         enabled -> MiuixTheme.colorScheme.error
         diagnostics.rootAccess.isGranted -> MiuixTheme.colorScheme.onSurfaceVariantSummary
         else -> MiuixTheme.colorScheme.error
@@ -153,7 +162,7 @@ private fun RootKeepAliveUiState.statusBadgeColor() =
 private fun RootKeepAliveUiState.guidanceText(): String =
     when {
         enabled ->
-            "已配置 Doze/AppOps/OOM 策略并安装 /data/adb/service.d 守护脚本；关闭转发守护时将同步关闭。"
+            "已请求开启，实际运行状态请查看下方诊断。关闭转发守护时会同时请求清理。"
         diagnostics.rootAccess.isGranted ->
             "通过 KernelSU 写入开机与被杀拉活守护脚本，并豁免 Doze 限制与 LMK 查杀。"
         else ->
@@ -171,6 +180,7 @@ private fun KeepAliveDiagnostics.summaryLines(): List<String> =
                 else -> "未安装"
             }
         add("KSU 守护脚本：$watchdog")
+        add(if (daemonServiceRunning) "前台服务：运行中" else "前台服务：未运行")
         val policyParts =
             buildList {
                 add(if (dozeWhitelisted) "Doze 白名单已生效" else "Doze 白名单未生效")

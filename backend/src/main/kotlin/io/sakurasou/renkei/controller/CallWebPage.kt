@@ -215,6 +215,7 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
 
     let isAccepted = false;
     let isMuted = false;
+    let audioConfirmed = false;
     let isEnded = false;
     let nextPlayTime = 0;
     let rxFrames = 0;
@@ -298,7 +299,7 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
     }
 
     function sendAudioPacket(packetUint8) {
-      if (isEnded) return;
+      if (!audioConfirmed || isMuted || isEnded) return;
       if (transportKind === 'wt' && wtDatagramWriter) {
         wtDatagramWriter.write(packetUint8).catch(() => {});
         txFrames++;
@@ -313,6 +314,7 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
     }
 
     function stopAudio() {
+      audioConfirmed = false;
       if (opusEncoder) {
         try { opusEncoder.close(); } catch (_) {}
         opusEncoder = null;
@@ -479,7 +481,7 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
     }
 
     function pushCapturedAudio(float32Input, inputSampleRate) {
-      if (isMuted || isEnded) return;
+      if (!audioConfirmed || isMuted || isEnded) return;
       if (activeCodec === 'opus' && opusEncoder && opusEncoder.state === 'configured') {
         const ratio = inputSampleRate / OPUS_SAMPLE_RATE;
         while (resamplePos < float32Input.length) {
@@ -620,6 +622,7 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
         video: false,
       });
 
+      if (isEnded) { stopAudio(); return; }
       const source = audioCtx.createMediaStreamSource(mediaStream);
       processorNode = audioCtx.createScriptProcessor(1024, 1, 1);
       const silentGain = audioCtx.createGain();
@@ -667,7 +670,8 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
           } else if (msg.detail) {
             statusDetail.textContent = msg.detail;
           }
-          if (msg.state === 'OFFHOOK') {
+          if (msg.state === 'OFFHOOK' && isAccepted && !isEnded) {
+            audioConfirmed = true;
             setBadge('通话中', 'active');
             endBtn.textContent = '挂断';
             startTimer();
@@ -805,13 +809,14 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
       setBadge('正在接通…', '');
       try {
         await startWebAudio();
+        if (isEnded) { stopAudio(); return; }
         isAccepted = true;
         endBtn.textContent = '挂断';
         muteBtn.disabled = false;
         keypadBtn.disabled = false;
         sendControl({ type: 'accept', codec: activeCodec });
-        startTimer();
       } catch (err) {
+        if (isEnded) { stopAudio(); return; }
         acceptBtn.disabled = false;
         setBadge('麦克风授权失败', 'ended');
         showError('无法打开麦克风，请在 Safari 浏览器允许麦克风权限后重试：' + (err && err.message ? err.message : err));
@@ -835,11 +840,14 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
       keypadBtn.classList.toggle('toggled', keypadEl.classList.contains('open'));
     };
 
+    // Navigation is not consent to reject or hang up a cellular call.
     window.addEventListener('pagehide', () => {
-      if (!isEnded) {
-        sendControl({ type: isAccepted ? 'hangup' : 'reject' });
-        stopAudio();
-      }
+      isEnded = true;
+      stopAudio();
+      closeTransport();
+    });
+    window.addEventListener('pageshow', event => {
+      if (event.persisted && isEnded) window.location.reload();
     });
 
     async function bootstrap() {

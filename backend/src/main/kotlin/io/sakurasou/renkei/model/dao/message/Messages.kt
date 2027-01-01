@@ -9,6 +9,11 @@ import org.jetbrains.exposed.v1.core.dao.id.LongIdTable
  */
 object Messages : LongIdTable() {
     val deviceID = reference("device_id", Devices)
+    val eventId = varchar("event_id", 64).nullable()
+    init {
+        uniqueIndex(deviceID, eventId)
+    }
+
     val title = varchar("title", 255).default("")
     val previewContent = varchar("preview_content", 255)
     val content = text("content")

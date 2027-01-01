@@ -1,5 +1,12 @@
 package io.sakurasou.renkei.model.dao.message
 
+import io.sakurasou.renkei.controller.request.MessageCategory
+import io.sakurasou.renkei.model.dao.relation.SubcribeRelation
+import io.sakurasou.renkei.model.entity.device.DevicePlatform
+import org.jetbrains.exposed.v1.core.and
+import org.jetbrains.exposed.v1.core.JoinType
+import org.jetbrains.exposed.v1.jdbc.insert
+import org.jetbrains.exposed.v1.jdbc.select
 import io.sakurasou.renkei.db.DatabaseSingleton
 import io.sakurasou.renkei.model.dao.device.Devices
 import io.sakurasou.renkei.model.entity.message.Message
@@ -8,25 +15,50 @@ import org.jetbrains.exposed.v1.jdbc.insertAndGetId
 import org.jetbrains.exposed.v1.jdbc.selectAll
 
 class MessageDAOImpl : MessageDAO {
-    override suspend fun saveMessage(message: Message): Long =
-        DatabaseSingleton.dbQuery {
-            val deviceID =
-                Devices
-                    .selectAll()
-                    .where { Devices.uniqueID eq message.deviceUniqueID }
-                    .singleOrNull()
-                    ?.get(Devices.id)
-                    ?: error("Unknown device: ${message.deviceUniqueID}")
+    override suspend fun saveMessage(message: Message, eventId: String?, category: MessageCategory?): Long =
+        DatabaseSingleton.dbQuery { storeMessage(message, eventId, category) }
 
-            Messages
-                .insertAndGetId {
-                    it[Messages.deviceID] = deviceID
-                    it[title] = message.title
-                    it[previewContent] = message.previewContent
-                    it[content] = message.content
-                    it[timestamp] = message.timestamp
-                }.value
+    internal fun storeMessage(message: Message, eventId: String?, category: MessageCategory?): Long {
+        val deviceID =
+            Devices
+                .selectAll()
+                .where { Devices.uniqueID eq message.deviceUniqueID }
+                .singleOrNull()
+                ?.get(Devices.id)
+                ?: error("Unknown device: ${message.deviceUniqueID}")
+
+        if (eventId != null) {
+            Messages.select(Messages.id)
+                .where { (Messages.deviceID eq deviceID) and (Messages.eventId eq eventId) }
+                .singleOrNull()?.let { return it[Messages.id].value }
         }
+
+        val messageId =
+            Messages.insertAndGetId {
+                it[Messages.eventId] = eventId
+                it[Messages.deviceID] = deviceID
+                it[title] = message.title
+                it[previewContent] = message.previewContent
+                it[content] = message.content
+                it[timestamp] = message.timestamp
+            }
+        // Snapshot recipients now so new subscribers cannot receive historical notifications.
+        val recipients = SubcribeRelation
+            .join(Devices, JoinType.INNER, SubcribeRelation.subcriberDeviceID, Devices.uniqueID)
+            .select(SubcribeRelation.subcriberDeviceID)
+            .where {
+                (SubcribeRelation.providerDeviceID eq message.deviceUniqueID) and
+                    (Devices.platform eq DevicePlatform.IOS.name)
+            }.map { it[SubcribeRelation.subcriberDeviceID] }
+        for (recipient in recipients) {
+            NotificationOutbox.insert {
+                it[NotificationOutbox.message] = messageId
+                it[subscriber] = recipient
+                it[NotificationOutbox.category] = category?.name
+            }
+        }
+        return messageId.value
+    }
 
     override suspend fun getMessageById(id: Long): Message? =
         DatabaseSingleton.dbQuery {

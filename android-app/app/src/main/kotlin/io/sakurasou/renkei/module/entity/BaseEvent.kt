@@ -13,7 +13,14 @@ sealed interface BaseEvent {
     val createdTime: Long
     val updatedTime: Long?
 
+    val eventId: String
+    val retryCount: Int
+    val nextRetryAt: Long
+    val lastError: String?
+
     enum class Status {
+        BRIDGING,
+        PERMANENT_FAILURE,
         SENDING,
         SENT,
         WAITING,

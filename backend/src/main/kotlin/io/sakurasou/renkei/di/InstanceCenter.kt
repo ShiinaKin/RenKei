@@ -61,7 +61,7 @@ object InstanceCenter {
                 )
             }
         }
-        notification = DIManager.getDIInstance().get()
+        notification = DIManager.getDIInstance().get<MessageNotification>().also { it.start(DIManager.getDIInstance().get()) }
         barkNotifier = DIManager.getDIInstance().get()
         callSessionManager = DIManager.getDIInstance().get()
         callQuicServer =

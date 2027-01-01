@@ -24,7 +24,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -151,9 +150,7 @@ constructor(
         DaemonService.setEnabled(context, enabled)
         if (!enabled) {
             viewModelScope.launch {
-                val keepAliveActive = runCatching { ksuKeepAliveManager.isEnabled.first() }.getOrDefault(false)
-                if (keepAliveActive) {
-                    val result = ksuKeepAliveManager.disable()
+                ksuKeepAliveManager.disableIfEnabled()?.let { result ->
                     keepAliveFeedbackState.value =
                         KeepAliveFeedbackState(
                             message =

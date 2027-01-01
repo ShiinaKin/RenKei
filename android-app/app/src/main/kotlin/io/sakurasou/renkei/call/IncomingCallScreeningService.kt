@@ -73,20 +73,17 @@ class IncomingCallScreeningService : CallScreeningService() {
         CoroutineScope(SupervisorJob() + ioDispatcher).launch {
             val settings = runCatching { settingsRepository.settings.first() }.getOrNull()
             val bridgeEnabled = settings != null && settings.callForwardingEnabled && settings.token.isNotBlank()
-            if (bridgeEnabled) {
-                CallBridgeService.startForIncomingCall(applicationContext, receipt.callerNumber)
-            }
-            val initialStatus = if (bridgeEnabled) BaseEvent.Status.SENT else BaseEvent.Status.WAITING
             runCatching {
-                incomingCallEventDAO.save(
+                val id = incomingCallEventDAO.save(
                     IncomingCallEvent(
                         number = receipt.callerNumber,
-                        status = initialStatus,
+                        status = if (bridgeEnabled) BaseEvent.Status.BRIDGING else BaseEvent.Status.WAITING,
+                        nextRetryAt = if (bridgeEnabled) System.currentTimeMillis() + 60_000L else 0L,
                         createdTime = receipt.receivedAtEpochMillis,
                     ),
                 )
-            }.onSuccess {
-                if (!bridgeEnabled) {
+                if (!bridgeEnabled || !CallBridgeService.startForIncomingCall(applicationContext, receipt.callerNumber, id)) {
+                    if (bridgeEnabled) incomingCallEventDAO.finishBridge(id, BaseEvent.Status.WAITING)
                     eventDatabaseListener.notifyNewEvent()
                 }
             }.onFailure { error ->
