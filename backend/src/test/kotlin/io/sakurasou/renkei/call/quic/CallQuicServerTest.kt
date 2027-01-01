@@ -588,7 +588,7 @@ class CallQuicServerTest {
                                     .initialMaxStreamsBidirectional(16)
                                     .datagram(16, 16)
                                     .build(),
-                            ).bind(0)
+                            ).bind("127.0.0.1", 0)
                             .sync()
                             .channel()
                     val quic =
@@ -629,7 +629,7 @@ class CallQuicServerTest {
                 // 3. Complete ACME rotation (matching new key): background reloader picks up v2 automatically.
                 keyFile.writeText(encodePem("PRIVATE KEY", bundleV2.keyPair.private.encoded))
                 var observedSubject: String? = null
-                repeat(20) {
+                for (attempt in 1..20) {
                     delay(100)
                     val (udpProbe, quicProbe) = connectRawClient()
                     observedSubject =
@@ -638,7 +638,7 @@ class CallQuicServerTest {
                             ?.name
                     quicProbe.close().sync()
                     udpProbe.close().sync()
-                    if (observedSubject == "CN=renkei-cert-v2") return@repeat
+                    if (observedSubject == "CN=renkei-cert-v2") break
                 }
                 assertEquals("CN=renkei-cert-v2", observedSubject)
 
