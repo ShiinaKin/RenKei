@@ -34,7 +34,7 @@ class CallNotificationDispatcher(
         publisherDeviceId: String,
         sessionId: String,
         callerNumber: String,
-        webToken: String,
+        webTokenFor: suspend (String) -> String,
         eventId: String? = null,
     ): CallDeliverySummary =
         coroutineScope {
@@ -56,27 +56,27 @@ class CallNotificationDispatcher(
                     .associate { it.first to null }
             }
 
-            val callUrl = barkConfig?.callURL(webToken)?.toString()
-            val notification =
-                BarkNotification(
-                    title = "来电：$callerNumber",
-                    body =
-                        if (callUrl != null) {
-                            "点击打开 RenKei 实时语音通话页接听或拒接"
-                        } else {
-                            "收到来自 $callerNumber 的来电（未配置 BARK_PUBLIC_BASE_URL，无法附带通话链接）"
-                        },
-                    url = callUrl,
-                    group = barkConfig?.callGroup,
-                    icon = barkConfig?.callIcon?.toString(),
-                    suppressDefaultIcon = barkConfig != null && barkConfig.callIcon == null,
-                    call = true,
-                    level = "timeSensitive",
-                    notificationId = "renkei-call-$sessionId",
-                )
-
             val results = jobs.map { (subscriberId, job) ->
                 async {
+                    val callUrl = barkConfig?.callURL(webTokenFor(subscriberId))?.toString()
+                    val notification =
+                        BarkNotification(
+                            title = "来电：$callerNumber",
+                            body =
+                                if (callUrl != null) {
+                                    "点击打开 RenKei 实时语音通话页接听或忽略"
+                                } else {
+                                    "收到来自 $callerNumber 的来电（未配置 BARK_PUBLIC_BASE_URL，无法附带通话链接）"
+                                },
+                            url = callUrl,
+                            group = barkConfig?.callGroup,
+                            icon = barkConfig?.callIcon?.toString(),
+                            suppressDefaultIcon = barkConfig != null && barkConfig.callIcon == null,
+                            call = true,
+                            level = "timeSensitive",
+                            notificationId = "renkei-call-$sessionId",
+                        )
+
                     val push = if (job == null) notification else notification.copy(
                         idempotencyKey = job.deliveryKey(now),
                         notificationId = "renkei-message-" + job.messageId,

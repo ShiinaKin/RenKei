@@ -147,10 +147,12 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
     <section class="panel">
       <div class="controls">
         <button id="acceptBtn" class="btn accept" disabled>接听</button>
-        <button id="endBtn" class="btn danger" disabled>拒接</button>
+        <button id="endBtn" class="btn danger" disabled>忽略</button>
         <button id="muteBtn" class="btn" disabled>静音</button>
         <button id="keypadBtn" class="btn" disabled>拨号盘</button>
       </div>
+      <button id="rejectBtn" class="btn danger" style="width:100%; margin-top:12px" hidden>拒接来电（所有设备）</button>
+      <button id="transferBtn" class="btn" style="width:100%; margin-top:12px" hidden>转接到其他设备</button>
       <div id="keypad" class="keypad"></div>
     </section>
   </main>
@@ -163,6 +165,8 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
     const metricsEl = document.getElementById('metrics');
     const errorText = document.getElementById('errorText');
     const acceptBtn = document.getElementById('acceptBtn');
+    const rejectBtn = document.getElementById('rejectBtn');
+    const transferBtn = document.getElementById('transferBtn');
     const endBtn = document.getElementById('endBtn');
     const muteBtn = document.getElementById('muteBtn');
     const keypadBtn = document.getElementById('keypadBtn');
@@ -215,6 +219,10 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
 
     let isAccepted = false;
     let accepting = false;
+    let hangingUp = false;
+    let resumeTimer = null;
+    let transferring = false;
+    let takingOver = false;
     let isMuted = false;
     let audioConfirmed = false;
     let isEnded = false;
@@ -356,16 +364,51 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
         try { wt.close(); } catch (_) {}
         wt = null;
       }
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        try { ws.close(); } catch (_) {}
+      if (ws) {
+        const previous = ws;
+        ws = null;
+        try { previous.close(); } catch (_) {}
       }
-      ws = null;
+      transportReady = false;
+    }
+
+    function clearResumeTimer() {
+      if (resumeTimer !== null) clearTimeout(resumeTimer);
+      resumeTimer = null;
+    }
+
+    function transportLost() {
+      if (isEnded) return;
+      if (!isAccepted || accepting || hangingUp) {
+        markEnded('与服务器的语音连接已断开');
+        return;
+      }
+      stopAudio();
+      closeTransport();
+      isAccepted = false;
+      transferring = false;
+      transferBtn.hidden = true;
+      transferBtn.textContent = '转接到其他设备';
+      muteBtn.disabled = true;
+      keypadBtn.disabled = true;
+      keypadEl.classList.remove('open');
+      acceptBtn.disabled = false;
+      acceptBtn.textContent = '重新连接';
+      endBtn.disabled = true;
+      setBadge('连接中断', '');
+      statusDetail.textContent = '麦克风已关闭，请在 15 秒内点击重新连接。';
+      if (resumeTimer === null) {
+        resumeTimer = setTimeout(() => markEnded('重连超时，语音桥接已结束'), 15000);
+      }
     }
 
     function markEnded(reason) {
       if (isEnded) return;
       isEnded = true;
       stopAudio();
+      clearResumeTimer();
+      transferBtn.hidden = true;
+      rejectBtn.hidden = true;
       clearCachedToken();
       setBadge('通话已结束', 'ended');
       statusDetail.textContent = reason || '通话会话已关闭';
@@ -647,18 +690,47 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
     }
 
     function handleControlMessage(msg) {
-      if (isEnded) return;
+      if (isEnded || (hangingUp && msg.type !== 'ended')) return;
       switch (msg.type) {
         case 'ready':
           transportReady = true;
           if (msg.codec === 'pcm') activeCodec = 'pcm';
-          setBadge(msg.state === 'ACTIVE' ? '通话中' : '来电响铃中', msg.state === 'ACTIVE' ? 'active' : '');
+          if (resumeTimer !== null) {
+            clearResumeTimer();
+            if (!isAccepted || (msg.state !== 'ACTIVE' && msg.state !== 'CONNECTING')) {
+              markEnded('无法恢复原通话');
+              return;
+            }
+            endBtn.disabled = false;
+            if (msg.state === 'ACTIVE') {
+              handleControlMessage({ type: 'state', state: 'OFFHOOK', codec: msg.codec });
+            }
+            return;
+          }
+          takingOver = msg.state === 'TRANSFER';
+          if (takingOver) {
+            if (msg.codec === 'opus' && !opusSupported) {
+              markEnded('此浏览器不支持当前通话的 Opus 编码，原设备仍在通话');
+              return;
+            }
+            activeCodec = msg.codec;
+            acceptBtn.textContent = '接手通话';
+          }
+          setBadge(takingOver ? '另一台设备正在转接' : '来电响铃中', '');
           statusDetail.textContent = '音频模式：' + modeLabel(msg.audioMode || session.audioMode);
           acceptBtn.disabled = false;
           endBtn.disabled = false;
           updateMetrics();
           break;
+        case 'transfer':
+          transferring = msg.connected === true;
+          transferBtn.textContent = transferring ? '取消转接' : '转接到其他设备';
+          statusDetail.textContent = transferring
+            ? '请在 30 秒内用另一台订阅设备打开原来电通知并点击「接手通话」。接手前本机保持通话。'
+            : '转接已取消或超时，本机继续通话。';
+          break;
         case 'peer':
+          rejectBtn.hidden = !msg.connected || takingOver || isAccepted || accepting;
           if (!msg.connected && (accepting || isAccepted || audioConfirmed)) {
             markEnded('手机端连接已断开，麦克风已关闭');
             return;
@@ -678,6 +750,9 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
             statusDetail.textContent = msg.detail;
           }
           if (msg.state === 'OFFHOOK' && isAccepted && !isEnded) {
+            takingOver = false;
+            transferBtn.hidden = false;
+            transferBtn.textContent = '转接到其他设备';
             audioConfirmed = true;
             setBadge('通话中', 'active');
             endBtn.textContent = '挂断';
@@ -690,9 +765,23 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
           if (accepting || isAccepted) markEnded('手机端音频异常，麦克风已关闭');
           showError(msg.message || '手机端音频通道异常');
           break;
-        case 'ended':
-          markEnded(msg.reason || '通话已结束');
+        case 'ended': {
+          const reasons = {
+            answered_elsewhere: '已在其他设备接听',
+            transferred: '通话已转接至其他设备',
+            transfer_cancelled: '转接已取消或超时，原设备仍在通话',
+            reconnected: '通话已重新连接',
+            ignored: '已在本机忽略来电',
+            rejected: '来电已被拒接',
+            remote_hangup: '你已挂断通话',
+            expired: '通话会话已过期',
+            answered_locally: '已在手机上接听',
+            too_many_pages: '此设备打开的页面过多，请先关闭其他页面',
+            invalid_token: '连接凭据已失效，请重新打开通知',
+          };
+          markEnded(reasons[msg.reason] || msg.reason || '通话已结束');
           break;
+        }
       }
     }
 
@@ -709,6 +798,7 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
         ]);
 
         const bidi = await candidate.createBidirectionalStream();
+        if (isEnded) { candidate.close(); return true; }
         wt = candidate;
         transportKind = 'wt';
         wtControlWriter = bidi.writable.getWriter();
@@ -716,13 +806,24 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
 
         sendControl({ type: 'auth', token: session.wsToken });
 
+        function disconnected() {
+          if (candidate !== wt || isEnded) return;
+          if (transportReady) {
+            transportLost();
+          } else {
+            closeTransport();
+            // Auth may already have consumed this page's first connection ticket.
+            bootstrap(true);
+          }
+        }
+
         (async () => {
           const reader = bidi.readable.getReader();
           let buf = '';
           try {
             while (!isEnded) {
               const { value, done } = await reader.read();
-              if (done) break;
+              if (done || candidate !== wt || isEnded) break;
               buf += textDecoder.decode(value, { stream: true });
               let nl;
               while ((nl = buf.indexOf('\n')) >= 0) {
@@ -733,6 +834,7 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
               }
             }
           } catch (_) {}
+          disconnected();
         })();
 
         (async () => {
@@ -740,35 +842,22 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
           try {
             while (!isEnded) {
               const { value, done } = await reader.read();
-              if (done) break;
+              if (done || candidate !== wt || isEnded) break;
               if (value) handleIncomingAudioPacket(value);
             }
           } catch (_) {}
         })();
 
-        candidate.closed.then(() => {
-          if (!isEnded) {
-            if (!transportReady) {
-              closeTransport();
-              connectWebSocket();
-            } else {
-              markEnded('与服务器的 QUIC 连接已断开');
-            }
-          }
-        }).catch(() => {
-          if (!isEnded) {
-            if (!transportReady) {
-              closeTransport();
-              connectWebSocket();
-            } else {
-              markEnded('与服务器的 QUIC 连接异常中断');
-            }
-          }
-        });
+        candidate.closed.then(disconnected, disconnected);
 
         updateMetrics();
         return true;
       } catch (_) {
+        if (wt === candidate && wt !== null) {
+          closeTransport();
+          bootstrap(true);
+          return true;
+        }
         if (candidate && candidate !== wt) {
           try { candidate.close(); } catch (_) {}
         }
@@ -781,14 +870,18 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
       transportKind = 'ws';
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
       const url = proto + '//' + location.host + '/call/ws/web/' + encodeURIComponent(session.sessionId);
-      ws = new WebSocket(url);
+      if (isEnded) return;
+      const socket = new WebSocket(url);
+      ws = socket;
       ws.binaryType = 'arraybuffer';
 
       ws.onopen = () => {
+        if (ws !== socket || isEnded) return;
         sendControl({ type: 'auth', token: session.wsToken });
       };
 
       ws.onmessage = event => {
+        if (ws !== socket || isEnded) return;
         if (event.data instanceof ArrayBuffer) {
           handleIncomingAudioPacket(new Uint8Array(event.data));
           return;
@@ -799,13 +892,10 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
       };
 
       ws.onclose = () => {
-        if (!isEnded) {
-          markEnded('与服务器的语音连接已断开');
-        }
+        if (ws === socket) transportLost();
       };
-
       ws.onerror = () => {
-        showError('WebSocket 连接失败，请检查网络或 HTTPS 证书');
+        if (ws === socket) showError('WebSocket 连接失败，请检查网络或 HTTPS 证书');
       };
       updateMetrics();
     }
@@ -813,6 +903,7 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
     acceptBtn.onclick = async () => {
       if (isAccepted || isEnded || accepting) return;
       accepting = true;
+      rejectBtn.disabled = true;
       showError('');
       acceptBtn.disabled = true;
       setBadge('正在接通…', '');
@@ -820,15 +911,21 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
         await startWebAudio();
         if (isEnded) { stopAudio(); return; }
         isAccepted = true;
+        rejectBtn.hidden = true;
         endBtn.textContent = '挂断';
         muteBtn.disabled = false;
         keypadBtn.disabled = false;
-        sendControl({ type: 'accept', codec: activeCodec });
+        if (resumeTimer !== null) {
+          connectWebSocket();
+        } else {
+          sendControl({ type: 'accept', codec: activeCodec });
+        }
       } catch (err) {
         if (isEnded) { stopAudio(); return; }
         stopAudio();
         isAccepted = false;
         acceptBtn.disabled = false;
+        rejectBtn.disabled = false;
         setBadge('麦克风授权失败', 'ended');
         showError('无法打开麦克风，请在 Safari 浏览器允许麦克风权限后重试：' + (err && err.message ? err.message : err));
       } finally {
@@ -838,8 +935,30 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
 
     endBtn.onclick = () => {
       if (isEnded) return;
-      sendControl({ type: isAccepted ? 'hangup' : 'reject' });
-      markEnded(isAccepted ? '你已挂断通话' : '你已拒接来电');
+      if (!isAccepted) {
+        sendControl({ type: 'ignore' });
+        markEnded('已在本机忽略，其他设备仍可接听');
+        return;
+      }
+      hangingUp = true;
+      stopAudio();
+      endBtn.disabled = true;
+      transferBtn.hidden = true;
+      setBadge('正在挂断…', '');
+      sendControl({ type: 'hangup' });
+      // Let the phone acknowledge the command before closing the control stream.
+      setTimeout(() => markEnded('未收到挂断确认，请检查手机通话状态'), 3000);
+    };
+
+    rejectBtn.onclick = () => {
+      if (rejectBtn.hidden || isAccepted || accepting || isEnded || takingOver) return;
+      if (!window.confirm('拒接会挂断手机上的这通来电，所有设备都将无法接听。确定拒接？')) return;
+      sendControl({ type: 'reject' });
+    };
+
+    transferBtn.onclick = () => {
+      if (!audioConfirmed || isEnded) return;
+      sendControl({ type: transferring ? 'cancel_transfer' : 'offer_transfer' });
     };
 
     muteBtn.onclick = () => {
@@ -856,6 +975,7 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
     // Navigation is not consent to reject or hang up a cellular call.
     window.addEventListener('pagehide', () => {
       isEnded = true;
+      clearResumeTimer();
       stopAudio();
       closeTransport();
     });
@@ -863,7 +983,7 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
       if (event.persisted && isEnded) window.location.reload();
     });
 
-    async function bootstrap() {
+    async function bootstrap(forceSocket = false) {
       if (!token) {
         setBadge('链接无效', 'ended');
         statusDetail.textContent = '未检测到通话令牌，请从 Bark 来电通知重新打开。';
@@ -881,10 +1001,14 @@ internal const val CALL_WEB_PAGE = """<!doctype html>
           throw new Error(await res.text() || ('HTTP ' + res.status));
         }
         session = await res.json();
+        if (session.state === 'ANSWERED_ELSEWHERE') {
+          markEnded('已在其他设备接听');
+          return;
+        }
         if (session.codec === 'pcm') activeCodec = 'pcm';
         callerNumberEl.textContent = session.callerNumber || '未知号码';
         statusDetail.textContent = '音频模式：' + modeLabel(session.audioMode);
-        const connectedWt = await connectWebTransport();
+        const connectedWt = !forceSocket && await connectWebTransport();
         if (!connectedWt) {
           connectWebSocket();
         }

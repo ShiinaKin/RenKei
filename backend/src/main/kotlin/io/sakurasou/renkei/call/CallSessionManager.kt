@@ -22,7 +22,6 @@ import org.slf4j.LoggerFactory
 
 data class CreatedCallSession(
     val sessionId: String,
-    val webToken: String,
     val sampleRate: Int,
     val codec: String,
     val quicUrl: String?,
@@ -59,8 +58,6 @@ class CallSessionManager(
     ): CreatedCallSession {
         val now = clock()
         val sessionId = randomToken(SESSION_ID_BYTES)
-        val webToken = randomToken(TOKEN_BYTES)
-        val wsToken = randomToken(TOKEN_BYTES)
         val expiresAt = now + config.ringingSessionTtl.toMillis()
 
         val record =
@@ -69,15 +66,11 @@ class CallSessionManager(
                 publisherDeviceId = publisherDeviceId,
                 callerNumber = callerNumber.trim().ifBlank { "未知号码" }.take(MAX_CALLER_LENGTH),
                 audioMode = audioMode.trim().ifBlank { "AUTO" }.take(MAX_MODE_LENGTH),
-                webTokenHash = sha256(webToken),
-                wsToken = wsToken,
-                wsTokenHash = sha256(wsToken),
                 expiresAtEpochMillis = expiresAt,
             )
         sessions[sessionId] = record
         return CreatedCallSession(
             sessionId = sessionId,
-            webToken = webToken,
             sampleRate = CallForwardingConfig.AUDIO_SAMPLE_RATE,
             codec = CallForwardingConfig.DEFAULT_CODEC,
             quicUrl = config.quic?.androidQuicUrl(),
@@ -85,317 +78,307 @@ class CallSessionManager(
         )
     }
 
+    // Each Bark target gets a separate invitation. An invitation can open a ringing
+    // page, but cannot recreate the secret of a browser that already answered.
+    suspend fun issueWebToken(sessionId: String, subscriber: String): String {
+        val record = checkNotNull(sessions[sessionId])
+        val token = sessionId + "." + randomToken(TOKEN_BYTES)
+        record.mutex.withLock {
+            record.invitations[digest(token)] = subscriber
+        }
+        return token
+    }
+
     suspend fun redeemWebToken(token: String): RedeemCallSessionResponse? {
-        val tokenHash = sha256(token)
-        val matched =
-            sessions.values.firstOrNull { record ->
-                MessageDigest.isEqual(record.webTokenHash, tokenHash)
-            } ?: return null
-
-        return matched.mutex.withLock {
-            if (matched.state == CallSessionState.ENDED || matched.expiresAtEpochMillis <= clock()) {
-                null
-            } else {
-                matched.toRedeemResponse(config)
-            }
-        }
-    }
-
-    suspend fun verifyAndroidOwnership(
-        sessionId: String,
-        publisherDeviceId: String,
-    ): Boolean {
-        val record = sessions[sessionId] ?: return false
+        val record = sessions[token.substringBefore('.')] ?: return null
         return record.mutex.withLock {
-            record.publisherDeviceId == publisherDeviceId &&
-                record.state != CallSessionState.ENDED &&
-                record.expiresAtEpochMillis > clock()
-        }
-    }
-
-    suspend fun verifyWebSocketToken(
-        sessionId: String,
-        wsToken: String,
-    ): RedeemCallSessionResponse? {
-        val record = sessions[sessionId] ?: return null
-        val tokenHash = sha256(wsToken)
-        return record.mutex.withLock {
-            if (
-                record.state == CallSessionState.ENDED ||
-                record.expiresAtEpochMillis <= clock() ||
-                !MessageDigest.isEqual(record.wsTokenHash, tokenHash)
-            ) {
-                null
-            } else {
-                record.toRedeemResponse(config)
+            val now = clock()
+            if (!record.live(now)) return null
+            val subscriber = record.invitations[digest(token)] ?: return null
+            val state = when {
+                record.state == CallSessionState.RINGING -> "RINGING"
+                record.state == CallSessionState.REJECTING -> return null
+                record.canTransferTo(subscriber, now) -> "TRANSFER"
+                else -> "ANSWERED_ELSEWHERE"
             }
-        }
-    }
-
-    suspend fun attachAndroidSocket(
-        sessionId: String,
-        socket: WebSocketSession,
-    ): Boolean = attachAndroidPeer(sessionId, WebSocketPeerTransport(socket, scope))
-
-    suspend fun attachWebSocket(
-        sessionId: String,
-        socket: WebSocketSession,
-    ): Boolean = attachWebPeer(sessionId, WebSocketPeerTransport(socket, scope))
-
-    suspend fun detachAndroidSocket(
-        sessionId: String,
-        socket: WebSocketSession,
-    ) {
-        val record = sessions[sessionId] ?: return
-        var webPeer: CallPeerTransport? = null
-        record.mutex.withLock {
-            val current = record.androidPeer as? WebSocketPeerTransport
-            if (current?.socket === socket) {
-                current.stop()
-                record.androidPeer = null
-                webPeer = record.webPeer
+            val wsToken = if (state == "ANSWERED_ELSEWHERE") "" else randomToken(TOKEN_BYTES)
+            if (wsToken.isNotEmpty()) {
+                // Bound unused credentials without evicting an attached browser or its resume key.
+                val pending = record.tickets.filterValues { it == subscriber }
+                if (pending.size >= MAX_TICKETS_PER_DEVICE) record.tickets.remove(pending.keys.first())
+                record.tickets[digest(wsToken)] = subscriber
             }
+            RedeemCallSessionResponse(
+                sessionId = record.sessionId,
+                callerNumber = record.callerNumber,
+                audioMode = record.audioMode,
+                state = state,
+                codec = record.codec,
+                wsToken = wsToken,
+                wtUrl = config.quic?.webTransportUrl(record.sessionId),
+                expiresAtEpochMillis = record.expiresAtEpochMillis,
+            )
         }
-        webPeer?.sendControl(json.encodeToString(CallControlMessage(type = "peer", connected = false)))
     }
 
-    suspend fun detachWebSocket(
-        sessionId: String,
-        socket: WebSocketSession,
-    ) {
-        val record = sessions[sessionId] ?: return
-        var androidPeer: CallPeerTransport? = null
-        record.mutex.withLock {
-            val current = record.webPeer as? WebSocketPeerTransport
-            if (current?.socket === socket) {
-                current.stop()
-                record.webPeer = null
-                record.discardAbandonedAccept()
-                androidPeer = record.androidPeer
-            }
-        }
-        androidPeer?.sendControl(json.encodeToString(CallControlMessage(type = "peer", connected = false)))
-    }
-
-    suspend fun attachAndroidPeer(
-        sessionId: String,
-        peer: CallPeerTransport,
-    ): Boolean {
+    suspend fun verifyAndroidOwnership(sessionId: String, publisherDeviceId: String): Boolean {
         val record = sessions[sessionId] ?: return false
-        val pending = mutableListOf<String>()
-        var webPeer: CallPeerTransport? = null
-        val attached =
-            record.mutex.withLock {
-                if (record.state == CallSessionState.ENDED || record.expiresAtEpochMillis <= clock()) {
-                    false
-                } else {
-                    record.androidPeer?.closeQuietly()
-                    record.androidPeer = peer
-                    pending.addAll(record.pendingControlsForAndroid)
-                    record.pendingControlsForAndroid.clear()
-                    webPeer = record.webPeer
-                    true
-                }
-            }
-        if (!attached) {
+        return record.mutex.withLock { record.publisherDeviceId == publisherDeviceId && record.live(clock()) }
+    }
+
+    suspend fun attachAndroidSocket(sessionId: String, socket: WebSocketSession): Boolean =
+        attachAndroidPeer(sessionId, WebSocketPeerTransport(socket, scope))
+
+    suspend fun detachAndroidSocket(sessionId: String, socket: WebSocketSession) {
+        val peer = sessions[sessionId]?.androidPeer as? WebSocketPeerTransport ?: return
+        if (peer.socket === socket) detachAndroidPeer(sessionId, peer)
+    }
+
+    suspend fun attachAndroidPeer(sessionId: String, peer: CallPeerTransport): Boolean {
+        val record = sessions[sessionId]
+        if (record == null) {
             peer.stop()
             return false
         }
+        return record.mutex.withLock {
+            if (!record.live(clock())) {
+                peer.stop()
+                return false
+            }
+            record.androidPeer?.let { previous -> scope.launch { previous.closeQuietly() } }
+            record.androidPeer = peer
+            if (record.activePeer != null || record.candidates.isNotEmpty()) {
+                peer.sendControl(peerFrame(record.activePeer ?: record.candidates.keys.first()))
+                record.webPeers().forEach { it.sendControl(peerFrame(peer)) }
+            }
+            record.pendingAccept?.let { peer.sendControl(it) }
+            record.pendingAccept = null
+            true
+        }
+    }
 
-        pending.forEach { peer.sendControl(it) }
-        webPeer?.sendControl(
-            json.encodeToString(CallControlMessage(type = "peer", connected = true, transport = peer.transportName)),
-        )
-        if (webPeer != null) {
-            peer.sendControl(
-                json.encodeToString(
-                    CallControlMessage(type = "peer", connected = true, transport = webPeer.transportName),
-                ),
-            )
+    suspend fun detachAndroidPeer(sessionId: String, peer: CallPeerTransport) {
+        val record = sessions[sessionId] ?: return
+        record.mutex.withLock {
+            if (record.androidPeer !== peer) return
+            record.androidPeer = null
+            peer.stop()
+            record.webPeers().forEach { it.sendControl(peerFrame(null)) }
+        }
+    }
+
+    fun webSocketPeer(socket: WebSocketSession) = WebSocketPeerTransport(socket, scope)
+
+    // Authenticate and attach under the same lock. A redemption can race an answer.
+    suspend fun attachWebPeer(sessionId: String, peer: CallPeerTransport, token: String): Boolean {
+        val record = sessions[sessionId]
+        if (record == null) {
+            peer.stop()
+            return false
+        }
+        val key = digest(token)
+        val rejection = record.mutex.withLock {
+            val now = clock()
+            if (!record.live(now)) return@withLock "expired"
+            val first = record.webPeers().isEmpty()
+            val state = if (record.owner?.key == key) {
+                // Only the original browser knows this key. A replacement invalidates
+                // all delayed frames and detach events from the old transport.
+                cancelTransfer(record)
+                record.activePeer?.let { previous -> dismiss(previous, "reconnected") }
+                record.switchPeer(peer)
+                record.resumeUntil = 0
+                record.state.name
+            } else {
+                val subscriber = record.tickets.remove(key)
+                    ?: return@withLock if (record.owner != null) "answered_elsewhere" else "invalid_token"
+                if (record.candidates.values.count { it.subscriber == subscriber } >= MAX_TICKETS_PER_DEVICE) {
+                    return@withLock "too_many_pages"
+                }
+                val phase = when {
+                    record.state == CallSessionState.RINGING -> "RINGING"
+                    record.canTransferTo(subscriber, now) -> "TRANSFER"
+                    else -> return@withLock "answered_elsewhere"
+                }
+                record.candidates[peer] = BrowserTicket(key, subscriber)
+                phase
+            }
+            peer.sendControl(json.encodeToString(CallControlMessage(
+                type = "ready", sessionId = sessionId, callerNumber = record.callerNumber,
+                state = state, audioMode = record.audioMode, codec = record.codec,
+                sampleRate = CallForwardingConfig.AUDIO_SAMPLE_RATE, transport = peer.transportName,
+            )))
+            record.androidPeer?.let { android ->
+                peer.sendControl(peerFrame(android))
+                if (first) android.sendControl(peerFrame(peer))
+            }
+            null
+        }
+        if (rejection != null) {
+            peer.sendControlAndClose(endFrame(rejection), rejection)
+            return false
         }
         return true
     }
 
-    suspend fun attachWebPeer(
-        sessionId: String,
-        peer: CallPeerTransport,
-    ): Boolean {
-        val record = sessions[sessionId] ?: return false
-        val pending = mutableListOf<String>()
-        var androidPeer: CallPeerTransport? = null
-        val attached =
-            record.mutex.withLock {
-                if (record.state != CallSessionState.RINGING || record.expiresAtEpochMillis <= clock()) {
-                    false
+    suspend fun detachWebPeer(sessionId: String, peer: CallPeerTransport) {
+        val record = sessions[sessionId] ?: return
+        record.mutex.withLock {
+            if (record.activePeer === peer) {
+                record.switchPeer(null)
+                cancelTransfer(record)
+                if (record.pendingAccept != null) {
+                    // The phone never received this answer. Do not answer on behalf of a departed page.
+                    record.pendingAccept = null
+                    record.owner = null
+                    record.state = CallSessionState.RINGING
+                    record.expiresAtEpochMillis = record.ringingDeadline
                 } else {
-                    record.webPeer?.closeQuietly()
-                    record.webPeer = peer
-                    pending.addAll(record.pendingControlsForWeb)
-                    record.pendingControlsForWeb.clear()
-                    androidPeer = record.androidPeer
-                    true
+                    record.resumeUntil = clock() + RESUME_MILLIS
                 }
+            } else if (record.candidates.remove(peer) == null) {
+                return
             }
-        if (!attached) {
             peer.stop()
-            return false
+            if (record.owner == null && record.candidates.isEmpty()) record.androidPeer?.sendControl(peerFrame(null))
         }
-
-        pending.forEach { peer.sendControl(it) }
-        androidPeer?.sendControl(
-            json.encodeToString(CallControlMessage(type = "peer", connected = true, transport = peer.transportName)),
-        )
-        if (androidPeer != null) {
-            peer.sendControl(
-                json.encodeToString(
-                    CallControlMessage(type = "peer", connected = true, transport = androidPeer.transportName),
-                ),
-            )
-        }
-        return true
     }
 
-    suspend fun detachAndroidPeer(
-        sessionId: String,
-        peer: CallPeerTransport,
-    ) {
+    suspend fun relayControlFromAndroid(sessionId: String, rawText: String) {
         val record = sessions[sessionId] ?: return
-        var webPeer: CallPeerTransport? = null
-        record.mutex.withLock {
-            if (record.androidPeer === peer) {
-                peer.stop()
-                record.androidPeer = null
-                webPeer = record.webPeer
-            }
-        }
-        webPeer?.sendControl(json.encodeToString(CallControlMessage(type = "peer", connected = false)))
-    }
-
-    suspend fun detachWebPeer(
-        sessionId: String,
-        peer: CallPeerTransport,
-    ) {
-        val record = sessions[sessionId] ?: return
-        var androidPeer: CallPeerTransport? = null
-        record.mutex.withLock {
-            if (record.webPeer === peer) {
-                peer.stop()
-                record.webPeer = null
-                record.discardAbandonedAccept()
-                androidPeer = record.androidPeer
-            }
-        }
-        androidPeer?.sendControl(json.encodeToString(CallControlMessage(type = "peer", connected = false)))
-    }
-
-    suspend fun relayControlFromAndroid(
-        sessionId: String,
-        rawText: String,
-    ) {
-        val record = sessions[sessionId] ?: return
-        val message = runCatching { json.decodeFromString<CallControlMessage>(rawText) }.getOrNull()
-        var target: CallPeerTransport? = null
-        var shouldEnd = false
-        var endReason = "ended"
-
-        record.mutex.withLock {
-            if (record.state == CallSessionState.ENDED || record.expiresAtEpochMillis <= clock()) return
-            when (message?.type) {
+        val message = runCatching { json.decodeFromString<CallControlMessage>(rawText) }.getOrNull() ?: return
+        val end = record.mutex.withLock {
+            if (!record.live(clock())) return
+            when (message.type) {
+                "ended" -> return@withLock message.reason ?: "android_ended"
                 "state" -> {
+                    if (message.state == "IDLE") return@withLock message.detail ?: "call_ended"
+                    if (message.state == "OFFHOOK") {
+                        if (record.owner == null) return@withLock "answered_locally"
+                        record.state = CallSessionState.ACTIVE
+                        record.expiresAtEpochMillis = clock() + config.activeSessionTtl.toMillis()
+                    } else if (record.state != CallSessionState.RINGING) return
                     message.audioMode?.takeIf(String::isNotBlank)?.let { record.audioMode = it }
                     message.codec?.takeIf(String::isNotBlank)?.let { record.codec = it }
-                    when (message.state) {
-                        "OFFHOOK" -> {
-                            record.state = CallSessionState.ACTIVE
-                            record.expiresAtEpochMillis = clock() + config.activeSessionTtl.toMillis()
-                        }
+                }
+            }
+            record.webPeers().forEach { it.sendControl(rawText) }
+            null
+        }
+        if (end != null) endSession(sessionId, end)
+    }
 
-                        "IDLE" -> {
-                            shouldEnd = true
-                            endReason = message.detail?.takeIf(String::isNotBlank) ?: "call_ended"
+    suspend fun relayControlFromWeb(sessionId: String, peer: CallPeerTransport, rawText: String) {
+        val record = sessions[sessionId] ?: return
+        val message = runCatching { json.decodeFromString<CallControlMessage>(rawText) }.getOrNull() ?: return
+        record.mutex.withLock {
+            val now = clock()
+            if (!record.live(now)) return
+            val ticket = record.candidates[peer]
+            if (ticket != null) {
+                when (message.type) {
+                    "accept" -> accept(record, peer, ticket, message, now)
+                    "reject" -> {
+                        // Only a ringing candidate may reject globally. A late command
+                        // from a losing page cannot hang up the winning call.
+                        if (record.state != CallSessionState.RINGING) return
+                        val phone = record.androidPeer ?: return
+                        record.state = CallSessionState.REJECTING
+                        phone.sendControl(json.encodeToString(CallControlMessage(type = "reject")))
+                        record.candidates.keys.forEach { dismiss(it, "rejected") }
+                        record.candidates.clear()
+                        record.tickets.clear()
+                    }
+                    "ignore" -> {
+                        val local = record.candidates.filterValues { it.subscriber == ticket.subscriber }
+                        local.keys.forEach {
+                            record.candidates.remove(it)
+                            dismiss(it, "ignored")
                         }
+                        if (record.webPeers().isEmpty()) record.androidPeer?.sendControl(peerFrame(null))
                     }
                 }
-
-                "ended" -> {
-                    shouldEnd = true
-                    endReason = message.reason?.takeIf(String::isNotBlank) ?: "android_ended"
+                return
+            }
+            if (record.activePeer !== peer) return
+            when (message.type) {
+                "hangup" -> {
+                    if (record.pendingAccept != null) {
+                        record.pendingAccept = null
+                        record.state = CallSessionState.ENDED
+                        scope.launch { endSession(sessionId, "cancelled") }
+                    } else {
+                        cancelTransfer(record)
+                        record.androidPeer?.sendControl(rawText)
+                    }
                 }
-            }
-            target = record.webPeer
-            if (!shouldEnd && target == null) {
-                record.enqueueForWeb(rawText)
+                "dtmf" -> if (record.state == CallSessionState.ACTIVE) record.androidPeer?.sendControl(rawText)
+                "offer_transfer" -> if (record.state == CallSessionState.ACTIVE) {
+                    record.transferUntil = now + TRANSFER_MILLIS
+                    peer.sendControl(json.encodeToString(CallControlMessage(type = "transfer", connected = true)))
+                }
+                "cancel_transfer" -> cancelTransfer(record)
             }
         }
+    }
 
-        if (shouldEnd) {
-            endSession(sessionId, endReason)
+    private fun accept(
+        record: CallSessionRecord,
+        peer: CallPeerTransport,
+        ticket: BrowserTicket,
+        message: CallControlMessage,
+        now: Long,
+    ) {
+        val transfer = record.state == CallSessionState.ACTIVE
+        if (transfer) {
+            if (!record.canTransferTo(ticket.subscriber, now)) return
+            if (message.codec != record.codec) {
+                peer.sendControl(json.encodeToString(CallControlMessage(type = "error", message = "设备不支持当前通话编码")))
+                return
+            }
+            record.activePeer?.let { dismiss(it, "transferred") }
         } else {
-            target?.sendControl(rawText)
+            if (record.state != CallSessionState.RINGING) return
+            record.codec = message.codec?.takeIf { it == "opus" || it == "pcm" } ?: record.codec
+            record.state = CallSessionState.CONNECTING
+            record.expiresAtEpochMillis = now + config.activeSessionTtl.toMillis()
+        }
+        record.owner = ticket
+        record.switchPeer(peer)
+        record.transferUntil = 0
+        record.tickets.clear()
+        record.candidates.remove(peer)
+        record.candidates.keys.forEach { dismiss(it, "answered_elsewhere") }
+        record.candidates.clear()
+        if (transfer) {
+            peer.sendControl(json.encodeToString(CallControlMessage(type = "state", state = "OFFHOOK", codec = record.codec)))
+        } else {
+            val command = json.encodeToString(CallControlMessage(type = "accept", codec = record.codec))
+            record.androidPeer?.sendControl(command) ?: run { record.pendingAccept = command }
         }
     }
 
-    suspend fun relayControlFromWeb(
-        sessionId: String,
-        rawText: String,
-    ) {
-        val record = sessions[sessionId] ?: return
-        val message = runCatching { json.decodeFromString<CallControlMessage>(rawText) }.getOrNull()
-        var target: CallPeerTransport? = null
-
-        record.mutex.withLock {
-            if (record.state == CallSessionState.ENDED || record.expiresAtEpochMillis <= clock()) return
-            if (message?.type == "accept") {
-                if (record.state != CallSessionState.RINGING || record.webPeer == null) return
-                message.codec?.takeIf(String::isNotBlank)?.let { record.codec = it }
-                record.state = CallSessionState.CONNECTING
-                record.expiresAtEpochMillis = clock() + config.activeSessionTtl.toMillis()
-            }
-            target = record.androidPeer
-            if (target == null) {
-                record.enqueueForAndroid(rawText)
-            }
-        }
-
-        target?.sendControl(rawText)
+    private fun cancelTransfer(record: CallSessionRecord) {
+        if (record.transferUntil == 0L) return
+        record.transferUntil = 0
+        record.tickets.clear()
+        record.candidates.keys.forEach { dismiss(it, "transfer_cancelled") }
+        record.candidates.clear()
+        record.activePeer?.sendControl(json.encodeToString(CallControlMessage(type = "transfer", connected = false)))
     }
 
-    fun relayAudioFromAndroid(
-        sessionId: String,
-        audioPacket: ByteArray,
-    ) {
-        val record = sessions[sessionId] ?: return
-        if (record.state == CallSessionState.ENDED || record.expiresAtEpochMillis <= clock()) return
-        record.webPeer?.sendAudio(audioPacket)
+    fun relayAudioFromAndroid(sessionId: String, audioPacket: ByteArray) {
+        sessions[sessionId]?.sendToBrowser(audioPacket, clock())
     }
 
-    fun relayAudioFromWeb(
-        sessionId: String,
-        audioPacket: ByteArray,
-    ) {
-        val record = sessions[sessionId] ?: return
-        if (record.state == CallSessionState.ENDED || record.expiresAtEpochMillis <= clock()) return
-        record.androidPeer?.sendAudio(audioPacket)
+    fun relayAudioFromWeb(sessionId: String, peer: CallPeerTransport, audioPacket: ByteArray) {
+        sessions[sessionId]?.sendToPhone(peer, audioPacket, clock())
     }
 
-    suspend fun endSession(
-        sessionId: String,
-        reason: String,
-    ): Boolean {
+    suspend fun endSession(sessionId: String, reason: String): Boolean {
         val record = sessions.remove(sessionId) ?: return false
-        var androidPeer: CallPeerTransport? = null
-        var webPeer: CallPeerTransport? = null
-        record.mutex.withLock {
-            record.state = CallSessionState.ENDED
-            androidPeer = record.androidPeer
-            webPeer = record.webPeer
-            record.androidPeer = null
-            record.webPeer = null
-        }
-
-        val endFrame = json.encodeToString(CallControlMessage(type = "ended", reason = reason))
-        androidPeer?.sendControlAndClose(endFrame, reason)
-        webPeer?.sendControlAndClose(endFrame, reason)
+        val peers = record.mutex.withLock { record.finish() }
+        peers.forEach { dismiss(it, reason) }
         logger.info("Ended call session {}: reason={}", sessionId.take(8), reason)
         return true
     }
@@ -403,7 +386,7 @@ class CallSessionManager(
     override fun close() {
         sessions.values.forEach { record ->
             record.androidPeer?.stop()
-            record.webPeer?.stop()
+            record.webPeers().forEach { it.stop() }
         }
         sessions.clear()
         scope.cancel()
@@ -411,23 +394,32 @@ class CallSessionManager(
 
     internal suspend fun purgeExpired() {
         for ((id, record) in sessions) {
-            if (record.expiresAtEpochMillis > clock()) continue
-            val peers = record.mutex.withLock {
-                if (record.expiresAtEpochMillis > clock() || !sessions.remove(id, record)) return@withLock null
-                record.state = CallSessionState.ENDED
-                val attached = listOfNotNull(record.androidPeer, record.webPeer)
-                record.androidPeer = null
-                record.webPeer = null
-                attached
-            } ?: continue
-            for (peer in peers) {
-                scope.launch {
-                    try {
-                        withTimeoutOrNull(2_000L) { peer.closeQuietly("expired") }
-                    } finally {
-                        peer.stop()
-                    }
+            val now = clock()
+            if (record.live(now) && (record.transferUntil == 0L || record.transferUntil > now)) continue
+            record.mutex.withLock {
+                if (!record.live(now)) {
+                    if (!sessions.remove(id, record)) return@withLock
+                    val reason = if (record.resumeUntil != 0L) "web_disconnected" else "expired"
+                    record.finish().forEach { dismiss(it, reason) }
+                } else if (record.transferUntil in 1..now) {
+                    cancelTransfer(record)
                 }
+            }
+        }
+    }
+
+    private fun peerFrame(peer: CallPeerTransport?) =
+        json.encodeToString(CallControlMessage(type = "peer", connected = peer != null, transport = peer?.transportName))
+
+    private fun endFrame(reason: String) = json.encodeToString(CallControlMessage(type = "ended", reason = reason))
+
+    // Never wait for a slow losing browser while holding the session mutex.
+    private fun dismiss(peer: CallPeerTransport, reason: String) {
+        scope.launch {
+            try {
+                withTimeoutOrNull(2_000L) { peer.sendControlAndClose(endFrame(reason), reason) }
+            } finally {
+                peer.stop()
             }
         }
     }
@@ -438,82 +430,89 @@ class CallSessionManager(
         return Base64.getUrlEncoder().withoutPadding().encodeToString(data)
     }
 
-    private fun sha256(value: String): ByteArray =
-        MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
+    private fun digest(value: String): String =
+        Base64.getUrlEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(value.toByteArray()))
 
     private companion object {
         const val SESSION_ID_BYTES = 18
         const val TOKEN_BYTES = 32
         const val MAX_CALLER_LENGTH = 64
         const val MAX_MODE_LENGTH = 32
+        const val MAX_TICKETS_PER_DEVICE = 8
+        const val RESUME_MILLIS = 15_000L
+        const val TRANSFER_MILLIS = 30_000L
     }
 }
+
+private data class BrowserTicket(val key: String, val subscriber: String)
 
 private class CallSessionRecord(
     val sessionId: String,
     val publisherDeviceId: String,
     val callerNumber: String,
-    @Volatile var audioMode: String,
-    val webTokenHash: ByteArray,
-    val wsToken: String,
-    val wsTokenHash: ByteArray,
+    var audioMode: String,
     @Volatile var expiresAtEpochMillis: Long,
 ) {
     val ringingDeadline = expiresAtEpochMillis
     val mutex = Mutex()
+    val invitations = mutableMapOf<String, String>()
+    val tickets = linkedMapOf<String, String>()
+    val candidates = ConcurrentHashMap<CallPeerTransport, BrowserTicket>()
+    var owner: BrowserTicket? = null
+    var pendingAccept: String? = null
+    var codec = CallForwardingConfig.DEFAULT_CODEC
+    @Volatile var state = CallSessionState.RINGING
+    @Volatile var resumeUntil = 0L
+    @Volatile var transferUntil = 0L
+    @Volatile var androidPeer: CallPeerTransport? = null
+    @Volatile var activePeer: CallPeerTransport? = null
+        private set
 
-    @Volatile
-    var state: CallSessionState = CallSessionState.RINGING
+    fun live(now: Long) = state != CallSessionState.ENDED && expiresAtEpochMillis > now &&
+        (resumeUntil == 0L || resumeUntil > now)
 
-    @Volatile
-    var codec: String = CallForwardingConfig.DEFAULT_CODEC
+    fun canTransferTo(subscriber: String, now: Long) =
+        state == CallSessionState.ACTIVE && activePeer != null && transferUntil > now && owner?.subscriber != subscriber
 
-    @Volatile
-    var androidPeer: CallPeerTransport? = null
+    fun webPeers() = candidates.keys.toList() + listOfNotNull(activePeer)
 
-    @Volatile
-    var webPeer: CallPeerTransport? = null
-
-    val pendingControlsForAndroid = ArrayDeque<String>()
-    val pendingControlsForWeb = ArrayDeque<String>()
-
-    // A departed browser must not answer a call later when Android connects.
-    fun discardAbandonedAccept() {
-        if (androidPeer == null && state == CallSessionState.CONNECTING) {
-            pendingControlsForAndroid.clear()
-            state = CallSessionState.RINGING
-            expiresAtEpochMillis = ringingDeadline
-        }
+    fun finish(): List<CallPeerTransport> {
+        state = CallSessionState.ENDED
+        val peers = webPeers() + listOfNotNull(androidPeer)
+        androidPeer = null
+        switchPeer(null)
+        candidates.clear()
+        return peers
     }
 
-    fun toRedeemResponse(config: CallForwardingConfig): RedeemCallSessionResponse =
-        RedeemCallSessionResponse(
-            sessionId = sessionId,
-            callerNumber = callerNumber,
-            audioMode = audioMode,
-            state = state.name,
-            sampleRate = CallForwardingConfig.AUDIO_SAMPLE_RATE,
-            codec = codec,
-            wsToken = wsToken,
-            wtUrl = config.quic?.webTransportUrl(sessionId),
-            expiresAtEpochMillis = expiresAtEpochMillis,
-        )
-
-    fun enqueueForAndroid(text: String) {
-        if (pendingControlsForAndroid.size >= MAX_PENDING_CONTROLS) {
-            pendingControlsForAndroid.removeFirst()
-        }
-        pendingControlsForAndroid.addLast(text)
+    @Synchronized
+    fun sendToBrowser(packet: ByteArray, now: Long) {
+        if (state == CallSessionState.ACTIVE && live(now)) activePeer?.sendAudio(packet)
     }
 
-    fun enqueueForWeb(text: String) {
-        if (pendingControlsForWeb.size >= MAX_PENDING_CONTROLS) {
-            pendingControlsForWeb.removeFirst()
-        }
-        pendingControlsForWeb.addLast(text)
+    private var lastSequence: Int? = null
+    private var offset: Int? = null
+
+    @Synchronized
+    fun switchPeer(peer: CallPeerTransport?) {
+        activePeer = peer
+        offset = null
     }
 
-    private companion object {
-        const val MAX_PENDING_CONTROLS = 32
+    // Preserve the phone's sequence filter across browsers. Offset the new stream
+    // once, keeping gaps, wrap-around and out-of-order packets intact.
+    @Synchronized
+    fun sendToPhone(peer: CallPeerTransport, packet: ByteArray, now: Long) {
+        if (activePeer !== peer || state != CallSessionState.ACTIVE || !live(now)) return
+        if (packet.size >= 6) {
+            val header = java.nio.ByteBuffer.wrap(packet)
+            val seq = header.getInt(2)
+            val last = lastSequence
+            val shift = offset ?: (if (last == null) 0 else last + 1 - seq).also { offset = it }
+            val mapped = seq + shift
+            if (last == null || mapped - last > 0) lastSequence = mapped
+            if (shift != 0) header.putInt(2, mapped)
+        }
+        androidPeer?.sendAudio(packet)
     }
 }

@@ -101,11 +101,11 @@ class CallSignalingTest {
             }
         }
         val dispatcher = CallNotificationDispatcher(relations, targets, bark, messageStore = dao)
-        assertEquals(CallDeliverySummary(1, 1), dispatcher.notifyIncomingCall("phone", "s", "caller", "token", "evt"))
+        assertEquals(CallDeliverySummary(1, 1), dispatcher.notifyIncomingCall("phone", "s", "caller", { "token" }, "evt"))
         assertEquals(setOf("a", "b"), sent.keys.toSet())
         val initialKey = assertNotNull(sent["b"]?.idempotencyKey)
         sent.clear()
-        dispatcher.notifyIncomingCall("phone", "s2", "caller", "token2", "evt")
+        dispatcher.notifyIncomingCall("phone", "s2", "caller", { "token2" }, "evt")
         assertTrue(sent.isEmpty())
         val job = transaction(db) { assertNotNull(NotificationOutbox.claim(System.currentTimeMillis() + 10_000L)) }
         assertEquals("b", job.subscriber)
@@ -124,7 +124,7 @@ class CallSignalingTest {
         sent.clear()
         val fallback = Message(deviceUniqueID = "phone", title = "caller", previewContent = "来电", content = "来电", timestamp = 1)
         dao.saveMessage(fallback, "fallback-first", MessageCategory.CALL)
-        dispatcher.notifyIncomingCall("phone", "s3", "caller", "token3", "fallback-first")
+        dispatcher.notifyIncomingCall("phone", "s3", "caller", { "token3" }, "fallback-first")
         assertTrue(sent.isEmpty())
         transaction(db) {
             val recipients = List(2) { assertNotNull(NotificationOutbox.claim(0)).subscriber }
@@ -138,7 +138,7 @@ class CallSignalingTest {
     @Test
     fun `creates call session, dispatches Bark call push, redeems web token, and relays text plus binary PCM`() =
         testApplication {
-            val capturedPushes = mutableListOf<BarkNotification>()
+            val capturedPushes = java.util.concurrent.CopyOnWriteArrayList<BarkNotification>()
             val sessionManager = CallSessionManager()
             val dispatcher =
                 CallNotificationDispatcher(
@@ -218,9 +218,10 @@ class CallSignalingTest {
             assertEquals(HttpStatusCode.Created, createResponse.status)
             val created = json.decodeFromString<CreateCallSessionResponse>(createResponse.bodyAsText())
             assertEquals(16_000, created.sampleRate)
-            assertEquals(1, created.notifiedSubscribers)
+            assertEquals(2, created.notifiedSubscribers)
 
-            val push = capturedPushes.single()
+            assertEquals(2, capturedPushes.map { it.url }.distinct().size)
+            val push = capturedPushes.first()
             assertTrue(push.call)
             assertEquals("timeSensitive", push.level)
             assertEquals("renkei 通话", push.group)
@@ -256,11 +257,24 @@ class CallSignalingTest {
             assertEquals("peer", androidPeerMsg.type)
             assertEquals(true, androidPeerMsg.connected)
 
-            // Web sends accept -> Android receives it
+            val secondToken = assertNotNull(capturedPushes.last().url).substringAfter("#")
+            val secondTicket = assertNotNull(sessionManager.redeemWebToken(secondToken))
+            val secondWs = wsClient.webSocketSession("/call/ws/web/" + created.sessionId)
+            secondWs.send(Frame.Text(json.encodeToString(CallControlMessage(type = "auth", token = secondTicket.wsToken))))
+            repeat(2) { secondWs.incoming.receive() }
+
+            // The first browser can still answer after the second browser connects.
             webWs.send(Frame.Text(json.encodeToString(CallControlMessage(type = "accept"))))
             val acceptMsg =
                 json.decodeFromString<CallControlMessage>((androidWs.incoming.receive() as Frame.Text).readText())
             assertEquals("accept", acceptMsg.type)
+            val dismissed = json.decodeFromString<CallControlMessage>((secondWs.incoming.receive() as Frame.Text).readText())
+            assertEquals("answered_elsewhere", dismissed.reason)
+            secondWs.close()
+
+            androidWs.send(Frame.Text(json.encodeToString(CallControlMessage(type = "state", state = "OFFHOOK"))))
+            val active = json.decodeFromString<CallControlMessage>((webWs.incoming.receive() as Frame.Text).readText())
+            assertEquals("OFFHOOK", active.state)
 
             // Bidirectional binary PCM frames
             val rxPcm = byteArrayOf(1, 2, 3, 4, 5, 6)
@@ -363,7 +377,7 @@ private class FakeSubscribeRelationDAO : SubcribeRelationDAO {
     ): Boolean = true
 
     override suspend fun getSubcribers(providerDeviceID: String): List<Pair<String, DevicePlatform>> =
-        listOf("ios-device-1" to DevicePlatform.IOS)
+        listOf("ios-device-1" to DevicePlatform.IOS, "ios-device-2" to DevicePlatform.IOS)
 }
 
 private class FakeNotificationTargetDAO : NotificationTargetDAO {
@@ -381,5 +395,5 @@ private class FakeNotificationTargetDAO : NotificationTargetDAO {
     override suspend fun getTarget(
         deviceUniqueID: String,
         provider: NotificationProvider,
-    ): String = "bark-key-ios-1"
+    ): String = "bark-key-" + deviceUniqueID
 }

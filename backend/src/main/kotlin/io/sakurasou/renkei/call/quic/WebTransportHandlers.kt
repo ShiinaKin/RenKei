@@ -19,8 +19,8 @@ import io.sakurasou.renkei.call.CallPeerTransport
 import io.sakurasou.renkei.call.CallSessionManager
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
-import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.slf4j.LoggerFactory
 
@@ -35,6 +35,9 @@ internal class WebTransportSession(
 
     @Volatile
     var authenticated: Boolean = false
+
+    // Accessed only on the parent QUIC event loop.
+    var controlClaimed: Boolean = false
 }
 
 internal class WebTransportSessionRegistry {
@@ -130,7 +133,7 @@ internal class WebTransportDatagramHandler(
                     if (wtSession != null && wtSession.authenticated) {
                         val payload = ByteArray(msg.readableBytes())
                         msg.readBytes(payload)
-                        sessionManager.relayAudioFromWeb(wtSession.callSessionId, payload)
+                        wtSession.peer?.let { sessionManager.relayAudioFromWeb(wtSession.callSessionId, it, payload) }
                     }
                 }
             } finally {
@@ -341,10 +344,9 @@ internal class WebTransportControlStreamHandler(
     private enum class AuthState { WAITING_AUTH, AUTHENTICATING, AUTHENTICATED }
 
     private val lineBuffer = StringBuilder()
-    private val pendingLines = ArrayDeque<String>()
+    // One reader processes controls in stream order, including controls sent during auth.
+    private val controls = Channel<String>(MAX_PENDING_CONTROL_LINES)
     private var authState = AuthState.WAITING_AUTH
-    private var attachedSession: WebTransportSession? = null
-    private var attachedPeer: NettyWebTransportPeer? = null
 
     override fun channelRead(
         ctx: ChannelHandlerContext,
@@ -369,13 +371,7 @@ internal class WebTransportControlStreamHandler(
     }
 
     override fun channelInactive(ctx: ChannelHandlerContext) {
-        val session = attachedSession
-        val peer = attachedPeer
-        attachedSession = null
-        attachedPeer = null
-        if (session != null && peer != null) {
-            scope.launch { sessionManager.detachWebPeer(session.callSessionId, peer) }
-        }
+        controls.close()
         super.channelInactive(ctx)
     }
 
@@ -396,19 +392,10 @@ internal class WebTransportControlStreamHandler(
         line: String,
     ) {
         when (authState) {
-            AuthState.AUTHENTICATED -> {
-                val existingSession = attachedSession ?: return
-                scope.launch { sessionManager.relayControlFromWeb(existingSession.callSessionId, line) }
+            AuthState.AUTHENTICATED, AuthState.AUTHENTICATING -> {
+                if (!controls.trySend(line).isSuccess) ctx.close()
                 return
             }
-
-            AuthState.AUTHENTICATING -> {
-                if (pendingLines.size < MAX_PENDING_CONTROL_LINES) {
-                    pendingLines.addLast(line)
-                }
-                return
-            }
-
             AuthState.WAITING_AUTH -> Unit
         }
 
@@ -426,16 +413,15 @@ internal class WebTransportControlStreamHandler(
             return
         }
 
+        if (wtSession.controlClaimed) {
+            ctx.close()
+            return
+        }
+        wtSession.controlClaimed = true
         authState = AuthState.AUTHENTICATING
         val stream = ctx.channel() as QuicStreamChannel
         val quicChannel = stream.parent()
         scope.launch {
-            val verified = sessionManager.verifyWebSocketToken(wtSession.callSessionId, token)
-            if (verified == null) {
-                wtLogger.warn("Rejected invalid WebTransport wsToken for session={}", wtSession.callSessionId.take(8))
-                stream.close()
-                return@launch
-            }
             val peer =
                 NettyWebTransportPeer(
                     quicChannel = quicChannel,
@@ -443,39 +429,27 @@ internal class WebTransportControlStreamHandler(
                     connectStream = wtSession.connectStream,
                     quarterStreamId = wtSession.quarterStreamId,
                 )
-            val attached = sessionManager.attachWebPeer(wtSession.callSessionId, peer)
+            val attached = sessionManager.attachWebPeer(wtSession.callSessionId, peer, token)
             if (!attached) {
                 stream.close()
                 return@launch
             }
             ctx.executor().execute {
+                if (!stream.isActive || !wtSession.connectStream.isActive || wtSession.peer != null) {
+                    scope.launch { sessionManager.detachWebPeer(wtSession.callSessionId, peer) }
+                    stream.close()
+                    return@execute
+                }
                 wtSession.peer = peer
                 wtSession.authenticated = true
-                attachedSession = wtSession
-                attachedPeer = peer
                 authState = AuthState.AUTHENTICATED
-
-                peer.sendControl(
-                    wtJson.encodeToString(
-                        CallControlMessage(
-                            type = "ready",
-                            sessionId = verified.sessionId,
-                            callerNumber = verified.callerNumber,
-                            state = verified.state,
-                            audioMode = verified.audioMode,
-                            sampleRate = verified.sampleRate,
-                            codec = verified.codec,
-                            transport = peer.transportName,
-                        ),
-                    ),
-                )
-                val queued = pendingLines.toList()
-                pendingLines.clear()
-                if (queued.isNotEmpty()) {
-                    scope.launch {
-                        queued.forEach { queuedLine ->
-                            sessionManager.relayControlFromWeb(wtSession.callSessionId, queuedLine)
+                scope.launch {
+                    try {
+                        for (control in controls) {
+                            sessionManager.relayControlFromWeb(wtSession.callSessionId, peer, control)
                         }
+                    } finally {
+                        sessionManager.detachWebPeer(wtSession.callSessionId, peer)
                     }
                 }
             }

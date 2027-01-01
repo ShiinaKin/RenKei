@@ -63,6 +63,7 @@ data class CallControlMessage(
 
 enum class CallSessionState {
     RINGING,
+    REJECTING,
     CONNECTING,
     ACTIVE,
     ENDED,

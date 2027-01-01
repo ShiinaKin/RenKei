@@ -26,8 +26,9 @@ import io.sakurasou.renkei.call.EndCallSessionRequest
 import io.sakurasou.renkei.call.RedeemCallSessionRequest
 import io.sakurasou.renkei.extension.getDeviceUniqueID
 import io.sakurasou.renkei.util.logReference
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.slf4j.LoggerFactory
 
@@ -81,45 +82,26 @@ fun Route.publicCallRoutes(sessionManager: CallSessionManager) {
                 (authFrame as? Frame.Text)
                     ?.let { runCatching { callJson.decodeFromString<CallControlMessage>(it.readText()) }.getOrNull() }
             val wsToken = authMsg?.takeIf { it.type == "auth" }?.token?.trim()
-            val verified = wsToken?.let { sessionManager.verifyWebSocketToken(sessionId, it) }
-            if (verified == null) {
+            if (wsToken.isNullOrBlank()) {
                 close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "Unauthorized"))
                 return@webSocket
             }
 
-            val attached = sessionManager.attachWebSocket(sessionId, this)
-            if (!attached) {
-                close(CloseReason(CloseReason.Codes.NORMAL, "Session ended"))
-                return@webSocket
-            }
-
-            send(
-                Frame.Text(
-                    callJson.encodeToString(
-                        CallControlMessage(
-                            type = "ready",
-                            sessionId = verified.sessionId,
-                            callerNumber = verified.callerNumber,
-                            state = verified.state,
-                            audioMode = verified.audioMode,
-                            sampleRate = verified.sampleRate,
-                            codec = verified.codec,
-                            transport = "ws",
-                        ),
-                    ),
-                ),
-            )
-
+            val peer = sessionManager.webSocketPeer(this)
             try {
+                if (!sessionManager.attachWebPeer(sessionId, peer, wsToken)) return@webSocket
                 for (frame in incoming) {
                     when (frame) {
-                        is Frame.Text -> sessionManager.relayControlFromWeb(sessionId, frame.readText())
-                        is Frame.Binary -> sessionManager.relayAudioFromWeb(sessionId, frame.readBytes())
+                        is Frame.Text -> sessionManager.relayControlFromWeb(sessionId, peer, frame.readText())
+                        is Frame.Binary -> sessionManager.relayAudioFromWeb(sessionId, peer, frame.readBytes())
                         else -> Unit
                     }
                 }
             } finally {
-                sessionManager.detachWebSocket(sessionId, this)
+                withContext(NonCancellable) {
+                    sessionManager.detachWebPeer(sessionId, peer)
+                    peer.stop()
+                }
             }
         }
     }
@@ -149,7 +131,7 @@ fun Route.authenticatedCallRoutes(
                     publisherDeviceId = publisherDeviceId,
                     sessionId = created.sessionId,
                     callerNumber = request.callerNumber,
-                    webToken = created.webToken,
+                    webTokenFor = { subscriber -> sessionManager.issueWebToken(created.sessionId, subscriber) },
                     eventId = eventId,
                 )
             callLogger.info(

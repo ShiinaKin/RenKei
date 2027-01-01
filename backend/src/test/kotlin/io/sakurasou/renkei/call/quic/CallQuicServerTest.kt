@@ -147,7 +147,7 @@ class CallQuicServerTest {
             try {
                 val created = sessionManager.createSession("android-1", "+86 13800138000", "TELEPHONY_DIRECT")
                 assertEquals("https://wt.example.com:8443", created.quicUrl)
-                val redeemed = assertNotNull(sessionManager.redeemWebToken(created.webToken))
+                val redeemed = assertNotNull(sessionManager.redeemWebToken(sessionManager.issueWebToken(created.sessionId, "ios")))
                 assertEquals("https://wt.example.com:8443/call/wt/web/${created.sessionId}", redeemed.wtUrl)
 
                 val androidJwt =
@@ -369,6 +369,15 @@ class CallQuicServerTest {
                     )
                 assertEquals("accept", acceptOnAndroid.type)
                 assertEquals("opus", acceptOnAndroid.codec)
+
+                androidStream.writeAndFlush(
+                    Unpooled.copiedBuffer(
+                        json.encodeToString(CallControlMessage(type = "state", state = "OFFHOOK")) + "\n",
+                        Charsets.UTF_8,
+                    ),
+                ).sync()
+                val active = json.decodeFromString<CallControlMessage>(assertNotNull(webControls.poll(5, TimeUnit.SECONDS)))
+                assertEquals("OFFHOOK", active.state)
 
                 // Bidirectional Opus datagrams: Android -> WebTransport
                 val rxOpusPacket = byteArrayOf(0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x78, 0x11, 0x22, 0x33)

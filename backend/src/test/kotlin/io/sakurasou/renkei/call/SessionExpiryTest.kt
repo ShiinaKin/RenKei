@@ -15,6 +15,9 @@ class SessionExpiryTest {
         val manager = CallSessionManager()
         try {
             val session = manager.createSession("device", "caller", "AUTO")
+            val invite = manager.issueWebToken(session.sessionId, "ios")
+            val ticket = checkNotNull(manager.redeemWebToken(invite)).wsToken
+            val second = checkNotNull(manager.redeemWebToken(invite)).wsToken
             val controls = mutableListOf<String>()
             fun peer() = object : CallPeerTransport {
                 override val transportName = "test"
@@ -25,9 +28,9 @@ class SessionExpiryTest {
                 override fun stop() = Unit
             }
             val browser = peer()
-            assertTrue(manager.attachWebPeer(session.sessionId, browser))
-            manager.relayControlFromWeb(session.sessionId, """{"type":"accept"}""")
-            assertFalse(manager.attachWebPeer(session.sessionId, peer()))
+            assertTrue(manager.attachWebPeer(session.sessionId, browser, ticket))
+            manager.relayControlFromWeb(session.sessionId, browser, """{"type":"accept"}""")
+            assertFalse(manager.attachWebPeer(session.sessionId, peer(), second))
             manager.detachWebPeer(session.sessionId, browser)
             assertTrue(manager.attachAndroidPeer(session.sessionId, peer()))
             assertTrue(controls.none { "accept" in it })
@@ -52,13 +55,14 @@ class SessionExpiryTest {
                 override suspend fun closeQuietly(reason: String) = stop()
                 override fun stop() { closed.complete(Unit) }
             }
-            manager.attachWebPeer(session.sessionId, peer)
+            val invite = manager.issueWebToken(session.sessionId, "ios")
+            manager.attachWebPeer(session.sessionId, peer, checkNotNull(manager.redeemWebToken(invite)).wsToken)
             now = session.expiresAtEpochMillis
-            manager.relayControlFromWeb(session.sessionId, """{"type":"accept"}""")
+            manager.relayControlFromWeb(session.sessionId, peer, """{"type":"accept"}""")
             manager.relayAudioFromAndroid(session.sessionId, byteArrayOf(1))
             assertEquals(0, packets)
             withTimeout(4_000L) { closed.await() }
-            assertNull(manager.redeemWebToken(session.webToken))
+            assertNull(manager.redeemWebToken(invite))
         } finally {
             manager.close()
         }

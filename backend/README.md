@@ -133,6 +133,17 @@ openssl rand -base64 24
 3. iPhone 点击通知在 Safari 打开 `/call`（若启用 QUIC，响应 CSP `connect-src` 自动放行 `CALL_QUIC_PUBLIC_URL` Origin），前端调用 `POST /call/redeem` 兑换临时 `wsToken` 与可选 `wtUrl`，优先建立 **HTTP/3 WebTransport（ALPN `h3`，Extended CONNECT `/call/wt/web/{sessionId}`）**，3.5 秒内未就绪或旧版浏览器不支持时自动回退至 `WSS /call/ws/web/{sessionId}`。
 4. 音频统一采用 6 字节帧头 `[codecTag(0x01=Opus | 0x02=PCM16), flags(0), uint32 seq BE, payload]`：优先协商 **Opus（48 kHz 单声道 24 kbps VoIP，20 ms 帧）**，浏览器或设备不支持时自动回退 16 kHz Int16LE PCM，并基于无符号序号窗口丢弃乱序/过时 UDP 包。
 
+### 多设备接听和转接
+
+同一通来电会向每台已订阅的 iOS 设备推送独立的接听链接。链接代表该订阅设备，请勿转发。网页打开时只加入等待队列，不会挤掉已打开的页面。多个页面同时接听时，后端以收到的第一条有效接听请求为准。浏览器先取得麦克风权限，再发出请求。
+
+- **接听**。只有接听方可以收发音频、发送拨号按键或挂断。其他页面会释放麦克风并显示“已在其他设备接听”。已送达的 Bark 通知仍可能留在通知中心，点开时会查询当前状态。
+- **忽略**。关闭该订阅设备正在等待的页面，其他设备继续响铃。手机连入后，另有“拒接来电（所有设备）”按钮，确认后会请求 Android 挂断这通来电。
+- **重连**。接听网页断网后会关闭麦克风。保留原页面，15 秒内点击“重新连接”，网页会通过 WebSocket 恢复原会话。刷新或重新打开通知无法恢复接听权限。超时仅结束语音桥接，蜂窝电话可能仍在通话，请检查手机。
+- **转接**。通话中点击“转接到其他设备”，30 秒内在另一台订阅设备打开本次来电的原始 Bark 通知，点击“接手通话”。转接期间，持有其他有效来电链接的设备均可申请接手。接手设备需要支持当前音频编码。接手成功后原设备退出，取消、超时或接手失败时原设备继续通话。普通补发提醒没有接听链接。
+
+在后端目录执行 `./gradlew test` 可运行会话、WebSocket 和 QUIC 测试。执行 `node --test src/test/js/call-web-page.test.cjs` 可运行接听网页的模拟测试。
+
 ### 启用 QUIC / WebTransport 配置指南
 
 **Android 端与 Safari 端无需任何额外配置**；服务端开启后会自动在信令响应中下发 `quicUrl` / `wtUrl`，两端优先走 QUIC/WebTransport，连不上或旧版浏览器不支持时自动回退 WSS。
