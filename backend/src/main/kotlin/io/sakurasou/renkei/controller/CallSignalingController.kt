@@ -47,7 +47,7 @@ fun Route.publicCallRoutes(sessionManager: CallSessionManager) {
             call.response.header("X-Robots-Tag", "noindex, nofollow")
             call.response.header(
                 "Content-Security-Policy",
-                "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self' ws: wss:",
+                "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self' ws: wss:",
             )
             call.respondText(CALL_WEB_PAGE, ContentType.Text.Html, HttpStatusCode.OK)
         }
