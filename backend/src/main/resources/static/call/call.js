@@ -111,12 +111,13 @@ function showError(msg) {
 function updateMetrics() {
   const tLabel = transportKind === 'wt' ? 'QUIC' : 'WSS';
   const cLabel = activeCodec === 'opus' ? 'Opus 48k' : 'PCM 16k';
+  const summary = tLabel + ' · ' + cLabel;
   if (!isAccepted && rxFrames === 0 && txFrames === 0) {
-    metricsEl.textContent = tLabel + ' · ' + cLabel;
+    metricsEl.textContent = summary;
     return;
   }
   const dropSuffix = droppedRxFrames > 0 ? ' · 丢弃:' + droppedRxFrames : '';
-  metricsEl.textContent = tLabel + ' · ' + cLabel + ' · RX:' + rxFrames + ' TX:' + txFrames + dropSuffix;
+  metricsEl.textContent = summary + '\nRX:' + rxFrames + ' TX:' + txFrames + dropSuffix;
 }
 
 function startTimer() {

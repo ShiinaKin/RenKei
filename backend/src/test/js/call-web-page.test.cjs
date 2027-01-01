@@ -265,6 +265,9 @@ test('WebTransport supports Safari/WebKit datagrams.createWritable() without dat
     run("handleControlMessage({type:'state',state:'OFFHOOK'})");
     run('sendAudioPacket(new Uint8Array([1, 0, 0, 0, 0, 1, 42]))');
     assert.equal(sentDatagrams.length, 1);
+    assert.equal(run('metricsEl.textContent'), 'QUIC · PCM 16k\nRX:0 TX:1');
+    run('droppedRxFrames = 2; updateMetrics()');
+    assert.equal(run('metricsEl.textContent'), 'QUIC · PCM 16k\nRX:0 TX:1 · 丢弃:2');
   } finally {
     run("markEnded('test')");
   }
